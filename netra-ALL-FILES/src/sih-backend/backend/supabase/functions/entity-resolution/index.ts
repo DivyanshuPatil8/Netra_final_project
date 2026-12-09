@@ -1,0 +1,10 @@
+import { authenticatedClient, error, handleOptions, json } from "../shared/http.ts";
+function normalized(value: string) { return value.trim().replace(/\s+/g, " ").toLocaleLowerCase(); }
+serve(async (req) => { const preflight = handleOptions(req); if (preflight) return preflight;
+  try { const { client, user } = await authenticatedClient(req); const payload = await req.json(); const left = typeof payload.entity_a?.label === "string" ? payload.entity_a.label : ""; const right = typeof payload.entity_b?.label === "string" ? payload.entity_b.label : "";
+    if (!left || !right || !payload.entity_a?.id || !payload.entity_b?.id) return error("VALIDATION_ERROR", "entity_a and entity_b require id and label"); const a = normalized(left); const b = normalized(right); const score = a === b ? 1 : (a.includes(b) || b.includes(a) ? .75 : 0); const reason = score === 1 ? "normalized exact label match" : score ? "normalized partial label match" : "no automatic match";
+    const { data: profile } = await client.from("user_profiles").select("role").eq("id", user.id).single(); if (!['admin', 'analyst'].includes(profile?.role || '')) return error("FORBIDDEN", "Only admins and analysts may create match candidates", 403);
+    const { data, error: databaseError } = await client.from("entity_match_candidates").insert({ entity_a: payload.entity_a, entity_b: payload.entity_b, match_score: score, matching_reason: reason, status: "pending" }).select("id,match_score,matching_reason,status").single(); if (databaseError) throw databaseError;
+    return json({ success: true, data: { candidate: data, automatic_merge: false }, metadata: { warning: "Candidates always require human confirmation." } }, 201);
+  } catch (caught) { const unauthenticated = caught instanceof Error && caught.message === "UNAUTHENTICATED"; return error(unauthenticated ? "UNAUTHENTICATED" : "RESOLUTION_FAILED", unauthenticated ? "Authentication required" : "Match candidate could not be created", unauthenticated ? 401 : 500); }
+});

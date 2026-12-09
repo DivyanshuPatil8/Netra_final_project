@@ -1,0 +1,24 @@
+$meta
+  title = NETRA — AI-Powered Criminal Network Analysis System
+  description = Ingest FIRs, CDRs, financial records, surveillance and intelligence reports; extract entities with NLP; resolve them into one knowledge graph; then apply graph analytics and anomaly detection to surface hidden criminal networks, key influencers and suspicious patterns.
+  tags = crime, network analysis, graph, nlp, osint, intelligence, police, fir, cdr, anti money laundering, cybersecurity, investigation
+  image = https://user.uploads.dev/file/18bdd756467e9e46996726956d3fdc6b.webp
+
+generateText = {import:ai-text-plugin}
+kv = {import:kv-plugin}
+
+caseDefaults
+  title = Demonstration case — Operation GRIDLOCK
+  jurisdiction = National Crime Records Bureau
+  window = 180 days
+
+intelSources
+  Case registry (persons, organisations, handsets, accounts, vehicles)
+  FIR and police reports
+  Call Detail Records
+  Financial transaction records
+  Surveillance and ANPR reports
+  Criminal history database
+  Intelligence agency reports
+  CDR analysis notes
+  Social media intelligence

@@ -1,0 +1,6 @@
+[
+  "backend/tests/test_core_rules.py::test_aggregate_statistics_are_not_person_records",
+  "backend/tests/test_core_rules.py::test_detect_columns_handles_csv_like_headers",
+  "backend/tests/test_core_rules.py::test_response_envelope",
+  "backend/tests/test_core_rules.py::test_validate_record_requires_source_provenance"
+]

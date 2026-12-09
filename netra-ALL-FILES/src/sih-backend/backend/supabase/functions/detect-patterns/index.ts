@@ -1,0 +1,9 @@
+import { authenticatedClient, error, handleOptions, json } from "../shared/http.ts";
+type Relationship = { source_entity_id: string; target_entity_id: string; relationship_type: string; source_id: string; id: string };
+serve(async (req) => { const preflight = handleOptions(req); if (preflight) return preflight;
+  try { const { client } = await authenticatedClient(req); const { data, error: databaseError } = await client.from("entity_relationships").select("id,source_entity_id,target_entity_id,relationship_type,source_id").limit(5000); if (databaseError) throw databaseError;
+    const groups = new Map<string, Relationship[]>(); for (const relationship of (data || []) as Relationship[]) { const key = [relationship.source_entity_id, relationship.target_entity_id, relationship.relationship_type].join(":"); groups.set(key, [...(groups.get(key) || []), relationship]); }
+    const patterns = [...groups.values()].filter((entries) => entries.length >= 2).map((entries) => ({ pattern_type: "REPEATED_CONNECTION", involved_entities: [entries[0].source_entity_id, entries[0].target_entity_id], evidence: { relationship_type: entries[0].relationship_type, relationship_ids: entries.map((entry) => entry.id), observation_count: entries.length }, source_ids: [...new Set(entries.map((entry) => entry.source_id))], confidence_score: Math.min(1, entries.length / 10), finding_status: "INFERENCE", warning: "This is an indicator requiring investigator review, not a confirmed fact." }));
+    return json({ success: true, data: { patterns }, metadata: { count: patterns.length, scanned_relationships: data?.length || 0, analysis_limit: 5000 } });
+  } catch (caught) { const unauthenticated = caught instanceof Error && caught.message === "UNAUTHENTICATED"; return error(unauthenticated ? "UNAUTHENTICATED" : "PATTERN_DETECTION_FAILED", unauthenticated ? "Authentication required" : "Pattern detection could not be completed", unauthenticated ? 401 : 500); }
+});

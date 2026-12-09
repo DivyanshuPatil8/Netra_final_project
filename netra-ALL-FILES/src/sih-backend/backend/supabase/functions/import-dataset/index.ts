@@ -1,0 +1,12 @@
+import { authenticatedClient, error, handleOptions, json } from "../shared/http.ts";
+const classes = new Set(["REAL_PUBLIC_DATA", "ANONYMIZED_PUBLIC_DATA", "AGGREGATE_STATISTICS", "USER_UPLOADED_DATA", "DEMO_ONLY"]);
+serve(async (req) => { const preflight = handleOptions(req); if (preflight) return preflight;
+  try { const { client, user } = await authenticatedClient(req); const payload = await req.json();
+    if (!payload.source_id || !payload.filename || !classes.has(payload.data_class) || !/\.(csv|json|xlsx)$/i.test(payload.filename)) return error("VALIDATION_ERROR", "source_id, CSV/JSON/XLSX filename and a valid data_class are required");
+    const { data: profile } = await client.from("user_profiles").select("role").eq("id", user.id).single(); if (profile?.role !== "admin") return error("FORBIDDEN", "Only an admin may start imports", 403);
+    const { data: source, error: sourceError } = await client.from("data_sources").select("id,data_class").eq("id", payload.source_id).single(); if (sourceError || !source) return error("SOURCE_NOT_FOUND", "The selected source does not exist", 404); if (source.data_class !== payload.data_class) return error("VALIDATION_ERROR", "Import data_class must match the registered data source");
+    const { data, error: databaseError } = await client.from("data_import_jobs").insert({ source_id: payload.source_id, filename: payload.filename, status: "pending", created_by: user.id, error_log: [] }).select("id,status,filename,source_id,created_at").single(); if (databaseError) throw databaseError;
+    const objectPath = `${user.id}/${data.id}/${payload.filename.replace(/[^a-zA-Z0-9._-]/g, "_")}`; const { data: upload, error: uploadError } = await client.storage.from("dataset-imports").createSignedUploadUrl(objectPath); if (uploadError) { await client.from("data_import_jobs").delete().eq("id", data.id); throw uploadError; }
+    return json({ success: true, data: { ...data, storage_path: objectPath, upload_token: upload.token, signed_url: upload.signedUrl }, metadata: { accepted: true, message: "Upload once using the signed URL, then process the private object in a server-side worker. The browser never receives a service-role credential." } }, 202);
+  } catch (caught) { const unauthenticated = caught instanceof Error && caught.message === "UNAUTHENTICATED"; return error(unauthenticated ? "UNAUTHENTICATED" : "IMPORT_FAILED", unauthenticated ? "Authentication required" : "Import job could not be created", unauthenticated ? 401 : 500); }
+});

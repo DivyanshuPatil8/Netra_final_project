@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Criminal Records Management Dashboard — NETRA</title>
+  <link rel="stylesheet" href="/src/records-styles.css" />
+</head>
+<body>
+  <!-- Auth Gate -->
+  <div id="recAuthGate" class="recAuthGate hidden">
+    <div class="recAuthCard">
+      <div class="recAuthBrand">
+        <div class="recLogo">CR</div>
+        <div>
+          <h1>Criminal Records Management</h1>
+          <p>Authorized Law-Enforcement Portal (RBAC &amp; AES-256 Encrypted)</p>
+        </div>
+      </div>
+      <form id="recLoginForm" class="recAuthForm">
+        <label>Username
+          <input id="recUser" type="text" required placeholder="admin / investigator / viewer" autocomplete="username" />
+        </label>
+        <label>Password
+          <input id="recPass" type="password" required placeholder="Enter password" autocomplete="current-password" />
+        </label>
+        <div id="recLoginErr" class="recErr"></div>
+        <button class="recBtn primary full" type="submit">Sign In</button>
+        <div class="recDemoRow">
+          <span>Demo Accounts:</span>
+          <button type="button" class="recChip" data-login="admin|Admin@1234">Admin</button>
+          <button type="button" class="recChip" data-login="investigator|Investigator@1234">Investigator</button>
+          <button type="button" class="recChip" data-login="viewer|Viewer@1234">Viewer (Masked)</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Dashboard Shell (Inspired by uploaded reference layout) -->
+  <div id="recShell" class="recShell hidden">
+    <aside class="recSidebar" id="recSidebar">
+      <div class="recSidebarBrand">
+        <div class="recLogo">CR</div>
+        <div>
+          <div class="recBrandTitle">CRIME RECORDS</div>
+          <div class="recBrandSub">NETRA Intelligence</div>
+        </div>
+      </div>
+
+      <nav class="recNav" id="recNav">
+        <button class="recNavItem active" data-view="dashboard"><span>🏠</span> Dashboard</button>
+        <button class="recNavItem" data-view="records"><span>📋</span> All Criminal Records</button>
+        <button class="recNavItem" data-view="add" id="navAdd"><span>➕</span> Add New Criminal</button>
+        <button class="recNavItem" data-view="categories"><span>🗂</span> Crime Categories</button>
+        <button class="recNavItem" data-view="statistics"><span>📊</span> Crime Statistics</button>
+        <button class="recNavItem" data-view="history"><span>🕒</span> Case History</button>
+        <button class="recNavItem" data-view="reports"><span>📄</span> Reports</button>
+      </nav>
+
+      <div class="recNavBottom">
+        <button class="recNavItem" data-view="settings"><span>⚙</span> Settings</button>
+        <button class="recNavItem" id="recLogoutBtn"><span>↪</span> Logout</button>
+      </div>
+    </aside>
+
+    <div class="recMain">
+      <header class="recTopbar">
+        <div class="recTopLeft">
+          <button class="recMenuBtn" id="recMenuBtn" aria-label="Toggle Menu">☰</button>
+          <h2 id="recPageTitle">Criminal Records Management Dashboard</h2>
+        </div>
+        <div class="recTopRight">
+          <input id="recTopSearch" type="search" placeholder="Search by name or Criminal ID..." />
+          <a href="/" class="recBtn outline">← NETRA Graph</a>
+          <span id="recUserBadge" class="recUserBadge"></span>
+        </div>
+      </header>
+
+      <main id="recContent" class="recContent"></main>
+    </div>
+  </div>
+
+  <div id="recToast" class="recToast hidden"></div>
+  <script type="module" src="/src/records-app.js"></script>
+</body>
+</html>

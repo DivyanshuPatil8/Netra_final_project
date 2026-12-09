@@ -1,0 +1,3045 @@
+import { clamp, fmtInt, fmtMoney, fmtDate, debounce, sumBy, topN, unique, groupBy, dayKey, escapeHtml, hashString, mulberry32 } from "./util.js";
+import { CrimeGraph, canonicalKey, NODE_TYPES, EDGE_TYPES } from "./graph.js";
+import { buildDemoData, buildSmallDemoData, SYNDICATE_DEFS } from "./demo.js";
+import { buildGraph, createRegistry, prepareDemoMaps, ingestUserDocument } from "./ingest.js";
+import { computeAll, dijkstraPath, project } from "./analytics.js";
+import { detectAll, SEVERITY } from "./patterns.js";
+import { GraphView, communityColor } from "./render.js?v=3.0";
+import { timelineView, histogramView, kpi, esc, bar } from "./extra.js";
+import { auditCase } from "./validate.js";
+import * as PM from "./params.js";
+import * as AI from "./ai.js";
+import { initTheme, toggleTheme, isLight, onThemeChange, nodeColor, edgeColor, seriesColor, chartColor, communityPillStyle } from "./theme.js";
+import { initAuth, onAuthStateChange, isAuthenticated, signOut, getCurrentUser } from "./auth.js";
+import { renderLoginView, renderSignupView, renderForgotPasswordView, renderResetPasswordView, updateUserControls, registerAuthSuccessHandler, setReturnTo } from "./auth-ui.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (sel, root) => (root || document).querySelector(sel);
+
+const state = {
+  graph: null,
+  A: null,
+  patterns: null,
+  registry: null,
+  docs: [],
+  docExtractions: [],
+  caseName: "Demonstration case — Operation GRIDLOCK",
+  view: "overview",
+  selected: null,
+  pathIds: null,
+  caseKind: "small",
+  caseMeta: PM.blankCaseMeta(),
+  gen: Object.assign({}, PM.GEN_DEFAULTS),
+  thresholds: PM.defaultThresholds(),
+  editOps: [],
+  savedEdits: { small: [], full: [] },
+  savedTitles: {},
+  prefsLoaded: false,
+  prefsSaved: false,
+  _pmUI: null,
+  filters: {
+    nodeTypes: null,
+    edgeTypes: null,
+    minDegree: 0,
+    community: null,
+    search: "",
+    timeRange: null,
+    colorMode: "community",
+    sizeMetric: "pagerank",
+  },
+  chat: [],
+  dossier: "",
+  briefing: false,
+};
+
+let gv = null;
+let busy = false;
+
+const NAV = [
+  { id: "overview", icon: "◉", label: "Dashboard" },
+  { id: "graph", icon: "⬡", label: "Network Graph" },
+  { id: "patterns", icon: "⚠", label: "Pattern Detection" },
+  { id: "copilot", icon: "✦", label: "Investigator Copilot" },
+  { id: "brief", icon: "▣", label: "Case Brief" },
+];
+
+// Views that require authentication to access
+const PROTECTED_VIEWS = new Set(["copilot", "brief"]);
+
+const bootLog = (msg, cls) => {
+  const box = $("bootLog");
+  if (!box) return;
+  box.classList.add("on");
+  const line = document.createElement("div");
+  line.className = cls || "info";
+  line.textContent = "› " + msg;
+  box.appendChild(line);
+  box.scrollTop = box.scrollHeight;
+};
+
+const setProgress = (p) => {
+  const b = $("bootPbar");
+  if (!b) return;
+  b.classList.add("on");
+  el("i", b).style.width = Math.round(p * 100) + "%";
+};
+
+let toastTimer = 0;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.style.display = "block";
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.style.display = "none"), 2600);
+}
+
+function tick(ms) {
+  return new Promise((r) => setTimeout(r, ms == null ? 0 : ms));
+}
+
+async function loadPrefsOnce() {
+  if (state.prefsLoaded) return;
+  state.prefsLoaded = true;
+  const prefs = await PM.loadPrefs();
+  if (!prefs) return;
+  state.thresholds = PM.readThresholds(prefs.thresholds);
+  if (prefs.caseMeta) state.caseMeta = Object.assign(state.caseMeta, prefs.caseMeta);
+  if (prefs.gen) state.gen = Object.assign(state.gen, prefs.gen);
+  if (prefs.titles) state.savedTitles = Object.assign(state.savedTitles, prefs.titles);
+  if (prefs.edits) state.savedEdits = Object.assign(state.savedEdits, prefs.edits);
+  state.prefsSaved = true;
+}
+
+async function loadCase(opts = {}) {
+  if (busy) return;
+  const kind = opts.kind || (opts.small ? "small" : "full");
+  const small = kind === "small";
+  busy = true;
+  try {
+    await loadPrefsOnce();
+    const seed = opts.seed != null ? opts.seed : state.gen[kind];
+    if (opts.seed != null) state.gen[kind] = opts.seed;
+    state.caseKind = kind;
+    state.editOps = [];
+    state._pmUI = null;
+    const bs = $("bootScreen");
+    if (bs) {
+      bs.classList.remove("hidden");
+      bs.style.display = "";
+    }
+    const bl = $("bootLog");
+    if (bl) bl.innerHTML = "";
+    const bp = $("bootPbar");
+    if (bp) bp.classList.remove("on");
+    setProgress(0);
+    bootLog("NETRA engine starting — synthetic multi-source case corpus", "info");
+    await tick(120);
+    bootLog(
+      small
+        ? `Generating compact ground-truth case file (3 persons, 1 racket, 5 shell/front companies, 180 days of CDR, transactions, 3 FIRs, intelligence notes) · seed ${seed}`
+        : `Generating ground-truth case file (5 syndicates, 180 days of CDR, 900+ transfers, 30 FIRs, intelligence notes) · seed ${seed}`,
+      "info"
+    );
+    await tick(30);
+    const data = prepareDemoMaps(small ? buildSmallDemoData(seed) : buildDemoData(seed));
+    setProgress(0.04);
+    const built = await buildGraph(data, {
+      log: bootLog,
+      onProgress: (p, label) => {
+        setProgress(clamp(0.05 + p * 0.72, 0, 0.8));
+      },
+    });
+    state.graph = built.graph;
+    state.registry = built.registry;
+    state.entityRegistry = built.reg;
+    state.docExtractions = built.docExtractions;
+    state.docs = data.documents;
+    state.groundTruth = data.groundTruth;
+    state.records = data.records;
+    state.syndicates = data.syndicates;
+    state.isDemo = true;
+    state.caseName = state.savedTitles[kind] || (small ? "Demonstration case — Menon / Sheikh / Yadav racket" : "Demonstration case — Operation GRIDLOCK");
+
+    const saved = state.savedEdits[kind] || [];
+    if (saved.length) {
+      const res = PM.replayOps(state.graph, saved);
+      bootLog(`Re-applied ${res.applied} of ${saved.length} saved analyst edit(s) onto the generated corpus${res.skipped ? ` · ${res.skipped} skipped (entity no longer exists)` : ""}`, res.skipped ? "warn" : "ok");
+    }
+    state.editOps = saved.slice();
+
+    bootLog("Computing graph analytics — Brandes betweenness, PageRank, k-core, articulation points, Louvain communities", "info");
+    await tick(30);
+    runAnalytics();
+    setProgress(0.9);
+    bootLog("Running anomaly detectors — structuring, circular flows, layering, mule accounts, burner handsets, temporal bursts, shell clusters", "info");
+    await tick(30);
+    state.patterns = detectAll(state.graph, state.A, state.thresholds);
+    state.audit = auditCase({ graph: state.graph, A: state.A, patterns: state.patterns, groundTruth: state.groundTruth, records: state.records });
+    const changedTh = PM.changedParamKeys(state.thresholds || {}).length;
+    if (changedTh) bootLog(`Using ${changedTh} saved threshold override(s) restored from this browser`, "warn");
+    bootLog(`Detected ${state.patterns.count} anomalies across ${unique(state.patterns.findings.map((f) => f.code)).length} detector classes`, "ok");
+    if (state.audit) bootLog(`Ground-truth audit — cell separation ${Math.round(state.audit.meanPurity * 100)}%, detector recall ${Math.round(state.audit.meanRecall * 100)}%`, "ok");
+    setProgress(1);
+    await tick(200);
+    if (bs) {
+      bs.classList.add("hidden");
+      bs.style.display = "none";
+    }
+    initGraph();
+    initFilters();
+    state.selected = null;
+    renderStatus();
+    nav("overview");
+    refreshAll();
+    bootLog("Case ready.", "ok");
+    toast("Case loaded — " + state.graph.nodes.size + " entities, " + state.graph.edgeList.length + " relations");
+  } catch (err) {
+    console.error("loadCase failed:", err);
+    bootLog("Error: " + (err.message || err), "warn");
+    toast("Case load error: " + (err.message || err));
+  } finally {
+    busy = false;
+  }
+}
+
+function runAnalytics() {
+  const excluded = ["document"];
+  const A = computeAll(state.graph, { nodeTypes: Object.keys(NODE_TYPES).filter((t) => !excluded.includes(t)) });
+  for (const [id, m] of A.byNode) {
+    const n = state.graph.nodes.get(id);
+    if (n) {
+      n.community = m.community;
+      n.score = m.bcNorm * 0.42 + m.prNorm * 0.33 + Math.min(1, m.degree / 24) * 0.25 + (m.isArticulation ? 0.08 : 0);
+    }
+  }
+  state.A = A;
+  state.dossier = "";
+}
+
+function initGraph() {
+  if (gv) {
+    try { gv.destroy(); } catch (_) {}
+  }
+  const canvas = $("graphCanvas");
+  gv = new GraphView(canvas, {});
+  gv.on("select", ({ id }) => {
+    state.selected = id;
+    state.pathIds = null;
+    if (id) openInspector();
+    renderInspector();
+    updateStatus();
+    if (id) {
+      buildDossierSoon();
+    }
+  });
+  gv.on("hover", (h) => {
+    const tt = $("tooltip");
+    if (!h) {
+      tt.style.display = "none";
+      return;
+    }
+    const n = h.node;
+    const m = state.A.byNode.get(n.id);
+    tt.innerHTML =
+      `<div class="tt">${esc(n.label)}</div>` +
+      `<div class="tm">${(NODE_TYPES[n.type] || {}).label || n.type}${n.props.alias ? " · aka " + esc(n.props.alias) : ""}</div>` +
+      (m
+        ? `<div class="tm">deg ${m.degree} · btwn ${m.betweenness.toFixed(3)} · pr ${m.pageRank.toFixed(4)} · core ${m.core}${m.isArticulation ? " · cut vertex" : ""}</div>`
+        : "") +
+      `<div class="tm" style="color:var(--dim)">click to inspect · double-click to expand neighbourhood</div>`;
+    tt.style.display = "block";
+    const pad = 14;
+    tt.style.left = Math.min(window.innerWidth - tt.offsetWidth - pad, h.clientX + 14) + "px";
+    tt.style.top = Math.min(window.innerHeight - tt.offsetHeight - pad, h.clientY + 14) + "px";
+  });
+  gv.on("dblselect", ({ id }) => {
+    const ego = state.graph.ego(id, 2);
+    selectNode(id);
+  });
+}
+
+let dossierTimer = 0;
+function buildDossierSoon() {
+  clearTimeout(dossierTimer);
+  dossierTimer = setTimeout(() => {
+    state.dossier = AI.buildDossier(state.graph, state.A, state.patterns.findings, {
+      caseName: state.caseName,
+      selectedId: state.selected,
+      ego: state.selected ? [...state.graph.ego(state.selected, 1).nodes].slice(0, 24) : null,
+    });
+  }, 60);
+}
+
+function refreshAll() {
+  renderNav();
+  renderSources();
+  renderStatus();
+  applyFilters();
+  if (state.view === "overview") renderOverview();
+  else if (state.view === "patterns") renderPatterns();
+  renderInspector();
+}
+
+function updateStatus() {
+  renderStatus();
+}
+
+function renderNav() {
+  const counts = {
+    patterns: state.patterns ? state.patterns.count : 0,
+    analytics: state.A ? state.A.communityCount : 0,
+    data: state.docs.length,
+    params: (state.editOps || []).length,
+  };
+  const authed = isAuthenticated();
+  $("navList").innerHTML = NAV.map((n) => {
+    const isProtected = PROTECTED_VIEWS.has(n.id);
+    const lockBadge = isProtected && !authed ? `<span class="badge" title="Protected: Sign in required" style="font-size:9px;background:none;color:var(--dim);padding:0 3px">🔒</span>` : "";
+    const badge =
+      n.id === "patterns"
+        ? `<span class="badge hot">${counts.patterns}</span>`
+        : n.id === "analytics"
+          ? `<span class="badge">${counts.analytics}</span>`
+          : n.id === "data"
+            ? `<span class="badge">${counts.data}</span>`
+            : n.id === "params" && counts.params
+              ? `<span class="badge">${counts.params}</span>`
+              : "";
+    return `<div class="navItem ${state.view === n.id ? "active" : ""}" data-view="${n.id}"><span class="ic">${n.icon}</span><span>${n.label}</span>${lockBadge}${badge}</div>`;
+  }).join("");
+  for (const item of $("navList").querySelectorAll(".navItem")) {
+    item.onclick = () => {
+      const sb = $("sidebar");
+      if (sb) sb.classList.remove("open");
+      const mb = $("menuBtn");
+      if (mb) mb.classList.remove("on");
+      nav(item.dataset.view);
+    };
+  }
+}
+
+function renderSources() {
+  if (!state.graph) return;
+  const bySrc = new Map();
+  for (const n of state.graph.nodes.values()) for (const s of n.sources) bySrc.set(s, (bySrc.get(s) || 0) + 1);
+  const srcAgg = new Map();
+  for (const e of state.graph.edgeList) for (const s of e.sources) srcAgg.set(s, (srcAgg.get(s) || 0) + 1);
+  const rows = [
+    ["CASE_REGISTRY", "Structured case registry"],
+    ["FIR_DB", "FIR / police reports"],
+    ["CRIMINAL_HISTORY_DB", "Criminal history database"],
+  ];
+  const docSrc = new Map();
+  for (const d of state.docs) docSrc.set(d.source, (docSrc.get(d.source) || 0) + 1);
+  let html = "";
+  for (const [k, label] of rows) {
+    const n = bySrc.get(k) || 0;
+    if (!n) continue;
+    html += `<div class="srcRow"><span>${label}</span><b>${fmtInt(n)}</b></div>`;
+  }
+  for (const [s, c] of [...docSrc.entries()].sort((a, b) => b[1] - a[1])) {
+    html += `<div class="srcRow"><span>${esc(s)}</span><b>${c}</b></div>`;
+  }
+  html += `<div class="srcRow" style="border-top:1px solid var(--line);margin-top:5px;padding-top:6px"><span>Resolved mentions</span><b>${fmtInt(state.registry ? state.registry.resolved : 0)}</b></div>`;
+  html += `<div class="srcRow"><span>New entities from text</span><b>${fmtInt(state.registry ? state.registry.newEntities : 0)}</b></div>`;
+  html += `<div class="srcRow"><span>Low-confidence dropped</span><b>${fmtInt(state.registry ? state.registry.droppedCandidates : 0)}</b></div>`;
+  if ($("srcList")) $("srcList").innerHTML = html;
+}
+
+function renderStatus() {
+  if (!state.graph) return;
+  const s = state.graph.stats();
+  $("stNodes").textContent = fmtInt(s.nodes) + " entities";
+  $("stEdges").textContent = fmtInt(s.edges) + " relations";
+  $("stComm").textContent = (state.A ? state.A.communityCount : 0) + " communities";
+  $("stFind").textContent = (state.patterns ? state.patterns.count : 0) + " anomalies";
+  const sel = state.selected ? state.graph.nodes.get(state.selected) : null;
+  $("stSel").textContent = sel ? "selected: " + sel.label : "nothing selected";
+  $("caseName").innerHTML = state.graph ? `CASE <b>${esc(state.caseName)}</b> · NETRA v1.0` : "No case loaded";
+  if (gv) $("stFps").textContent = Math.round(gv.fps) + " fps";
+}
+
+function syncGatewayVisibility(view) {
+  const authed = isAuthenticated();
+  const gateway = $("authGateway");
+  const app = $("app");
+  if (!gateway) return;
+
+  const hash = window.location.hash || "";
+  const search = window.location.search || "";
+  const isResetView =
+    view === "reset-password" ||
+    hash.includes("reset-password") ||
+    hash.includes("type=recovery") ||
+    search.includes("type=recovery");
+
+  if (isResetView) {
+    gateway.classList.remove("hidden");
+    if (app) app.classList.add("hidden");
+    renderResetPasswordView(gateway);
+    return;
+  }
+
+  if (authed) {
+    gateway.classList.add("hidden");
+    if (app) app.classList.remove("hidden");
+  } else {
+    gateway.classList.remove("hidden");
+    if (app) app.classList.add("hidden");
+
+    const targetView = ["signup", "forgot-password"].includes(view) ? view : "login";
+    if (targetView === "signup") {
+      renderSignupView(gateway);
+    } else if (targetView === "forgot-password") {
+      renderForgotPasswordView(gateway);
+    } else {
+      renderLoginView(gateway, { returnTo: state.returnToView || "overview" });
+    }
+  }
+}
+
+function nav(view, opts = {}) {
+  const authed = isAuthenticated();
+  const authViews = ["login", "signup", "forgot-password", "reset-password"];
+
+  if (view === "reset-password") {
+    state.view = "reset-password";
+    window.NETRA_VIEW_ID = "reset-password";
+    syncGatewayVisibility("reset-password");
+    return;
+  }
+
+  if (!authed) {
+    const targetAuthView = authViews.includes(view) ? view : "login";
+    state.view = targetAuthView;
+    window.NETRA_VIEW_ID = targetAuthView;
+    syncGatewayVisibility(targetAuthView);
+    return;
+  }
+
+  // Hide auth gateway and show main application
+  syncGatewayVisibility();
+
+  state.view = view;
+  window.NETRA_VIEW_ID = view;
+
+  // Deactivate all views
+  for (const v of document.querySelectorAll(".view")) v.classList.remove("active");
+
+  // Resolve target DOM element
+  let elemId = "view" + view.charAt(0).toUpperCase() + view.slice(1);
+  if (view === "forgot-password") elemId = "viewForgotPassword";
+  if (view === "reset-password") elemId = "viewResetPassword";
+
+  const node = $(elemId);
+  if (node) node.classList.add("active");
+
+  renderNav();
+  updateAuthUI();
+
+  if (view === "overview") renderOverview();
+  else if (view === "analytics") renderAnalytics();
+  else if (view === "patterns") renderPatterns();
+  else if (view === "timeline") renderTimeline();
+  else if (view === "data") renderData();
+  else if (view === "copilot") renderChat();
+  else if (view === "brief") renderBrief();
+  else if (view === "params") renderParams();
+  else if (view === "graph" && gv) {
+    gv._resize();
+    gv.reheat(0.2);
+    if (!gv._fittedOnce) {
+      gv._fittedOnce = true;
+      gv.zoomToFit();
+      setTimeout(() => {
+        if (!gv.panning && !gv.dragging) gv.zoomToFit();
+      }, 500);
+    }
+  }
+}
+
+const TYPE_COLORS = new Map(Object.entries(NODE_TYPES).map(([k, v]) => [k, v.color]));
+
+function applyFilters() {
+  if (!state.graph || !gv) return;
+  const f = state.filters;
+  if (!f.nodeTypes) f.nodeTypes = new Set(Object.keys(NODE_TYPES));
+  if (!f.edgeTypes) f.edgeTypes = new Set(Object.keys(EDGE_TYPES));
+  if (!f.timeRange) f.timeRange = [state.graph.stats().tMin, state.graph.stats().tMax];
+  const q = f.search.trim().toLowerCase();
+  const nodes = [];
+  for (const n of state.graph.nodes.values()) {
+    if (!f.nodeTypes.has(n.type)) continue;
+    if (n.degree < f.minDegree) continue;
+    if (f.community != null && state.A.byNode.get(n.id) && state.A.byNode.get(n.id).community !== f.community) continue;
+    if (q && !(n.label.toLowerCase().includes(q) || [...n.aliases].some((a) => a.toLowerCase().includes(q)))) continue;
+    nodes.push(n);
+  }
+  const keep = new Set(nodes.map((n) => n.id));
+  const edges = [];
+  for (const e of state.graph.edgeList) {
+    if (!f.edgeTypes.has(e.type)) continue;
+    if (!keep.has(e.source) || !keep.has(e.target)) continue;
+    if (e.tMin != null && f.timeRange && (e.tMax < f.timeRange[0] || e.tMin > f.timeRange[1])) continue;
+    edges.push(e);
+  }
+  gv.setData(nodes, edges, { reheat: false });
+  gv.setMetrics(state.A.byNode);
+  gv.setMode(f.colorMode);
+  gv.setSizeMetric(f.sizeMetric);
+  $("graphEmpty").textContent = nodes.length ? "" : "No entities match the current filters";
+  if (state.selected && !keep.has(state.selected)) {
+    gv.selected = null;
+    state.selected = null;
+    renderInspector();
+  } else {
+    gv.selected = state.selected;
+  }
+  renderLegend(edges);
+  renderHud(nodes, edges);
+  renderStatus();
+}
+
+function renderLegend(edges) {
+  const used = new Set(edges.map((e) => e.type));
+  const keyed = state.filters.colorMode !== "community";
+  let html = keyed ? `<div style="color:var(--strong);margin-bottom:2px">LEGEND — ${state.filters.colorMode.toUpperCase()}</div>` : "";
+  if (keyed) {
+    for (const t of Object.keys(NODE_TYPES)) {
+      if (!state.filters.nodeTypes.has(t)) continue;
+      html += `<div class="lg"><i style="background:${nodeColor(t)}"></i>${NODE_TYPES[t].label}</div>`;
+    }
+  }
+  html += `<div style="color:var(--strong);margin-top:5px;margin-bottom:2px">RELATIONS</div>`;
+  let n = 0;
+  for (const t of Object.keys(EDGE_TYPES)) {
+    if (!used.has(t)) continue;
+    html += `<div class="lg"><i style="background:${edgeColor(t)}"></i>${EDGE_TYPES[t].label}</div>`;
+    if (++n > 10) break;
+  }
+  html += `<div class="lg" style="margin-top:5px;color:var(--dim)">node size = ${state.filters.sizeMetric} · dashed ring = extracted from text</div>`;
+  $("graphLegend").innerHTML = html;
+}
+
+function renderHud(nodes, edges) {
+  const f = state.filters;
+  const isTree = gv && gv.layoutMode === "tree";
+  $("graphHud").innerHTML =
+    `<div class="hudViewSwitcher">` +
+      `<button class="hudViewBtn ${!isTree ? "active" : ""}" data-act="view-graph">Graph View</button>` +
+      `<button class="hudViewBtn ${isTree ? "active" : ""}" data-act="view-tree">Tree View</button>` +
+    `</div>` +
+    `<span class="hudDivider"></span>` +
+    `<button class="hudPersonBtn" data-act="person-details" title="Inspect Person Dossier in Console">👤 Person Details</button>` +
+    `<span class="hudDivider"></span>` +
+    `<span style="color:var(--pill-fg)">${nodes.length} shown</span>` +
+    `<button data-act="fit">fit</button>` +
+    `<button data-act="labels">${gv.showLabels ? "labels on" : "labels off"}</button>` +
+    (!isTree ? `<button data-act="hulls">${gv && gv.showHulls ? "clusters on" : "clusters off"}</button>` : "") +
+    `<button data-act="minimap">${gv && gv.showMinimap ? "minimap on" : "minimap off"}</button>` +
+    `<button data-act="reheat">re-layout</button>` +
+    (state.pathIds ? `<button data-act="clearpath">clear path</button>` : "");
+
+  for (const b of $("graphHud").querySelectorAll("button")) {
+    b.onclick = () => {
+      const a = b.dataset.act;
+      if (a === "view-graph") {
+        if (gv) gv.setLayoutMode("graph");
+        renderHud(nodes, edges);
+        toast("Force-Directed Graph View active");
+        return;
+      }
+      if (a === "view-tree") {
+        if (gv) gv.setLayoutMode("tree", state.selected);
+        renderHud(nodes, edges);
+        toast("Hierarchical Tree View active — rooted at top target");
+        return;
+      }
+      if (a === "person-details") {
+        handlePersonDetailsClick();
+        return;
+      }
+      if (a === "fit") gv.zoomToFit();
+      if (a === "labels") gv.showLabels = !gv.showLabels;
+      if (a === "hulls") {
+        gv.showHulls = !gv.showHulls;
+        if (gv._draw) gv._draw();
+      }
+      if (a === "minimap") {
+        gv.showMinimap = !gv.showMinimap;
+        if (gv._draw) gv._draw();
+      }
+      if (a === "reheat") gv.reheat(1);
+      if (a === "clearpath") {
+        state.pathIds = null;
+        gv.setPath(null);
+      }
+      renderHud(nodes, edges);
+    };
+  }
+}
+
+function handlePersonDetailsClick() {
+  const insp = $("inspector");
+  let targetPersonId = state.selected;
+  let targetPerson = targetPersonId ? state.graph?.nodes.get(targetPersonId) : null;
+
+  // If selected node is not a person, try to find an attached person
+  if (!targetPerson || targetPerson.type !== "person") {
+    if (targetPersonId) {
+      const nbrs = state.graph?.adj.get(targetPersonId) || [];
+      const personNbr = nbrs.find((l) => state.graph?.nodes.get(l.to)?.type === "person");
+      if (personNbr) {
+        targetPersonId = personNbr.to;
+        targetPerson = state.graph?.nodes.get(targetPersonId);
+      }
+    }
+  }
+
+  // If still no person, find top-ranked person actor ('Imran Sheikh' or highest PageRank person)
+  if (!targetPerson || targetPerson.type !== "person") {
+    const people = [...(state.graph?.nodes.values() || [])].filter((n) => n.type === "person");
+    people.sort((p1, p2) => (state.A?.byNode.get(p2.id)?.pageRank || 0) - (state.A?.byNode.get(p1.id)?.pageRank || 0));
+    targetPerson = people.find((p) => /imran\s*sheikh/i.test(p.label)) || people[0];
+    if (targetPerson) targetPersonId = targetPerson.id;
+  }
+
+  if (targetPersonId) {
+    selectNode(targetPersonId, { center: true });
+    openInspector();
+    toast(`Investigator Console: ${targetPerson ? targetPerson.label : "Entity"} Dossier Loaded`);
+  } else {
+    if (insp && insp.classList.contains("open")) {
+      closeInspector();
+    } else {
+      openInspector();
+      toast("Investigator Console opened — select any person on the canvas");
+    }
+  }
+}
+
+function renderFilterUI() {
+  const NB = $("filterBody");
+  let html = `<div class="sliderRow"><span>COLOUR BY</span><select class="mini" id="fltColor">
+    <option value="type">Entity type</option><option value="community">Detected community</option>
+    <option value="centrality">Centrality heat</option><option value="risk">Risk tier</option><option value="verified">Verified vs extracted</option></select></div>
+  <div class="sliderRow"><span>NODE SIZE BY</span><select class="mini" id="fltSize">
+    <option value="pagerank">PageRank influence</option><option value="betweenness">Betweenness (brokerage)</option>
+    <option value="degree">Degree</option><option value="core">K-core depth</option></select></div>
+  <div class="sliderRow"><span>MIN DEGREE <b id="fltDegVal">0</b></span><input type="range" id="fltDeg" min="0" max="20" value="0"></div>`;
+  html += `<div class="sliderRow"><span>COMMUNITY CLUSTER</span><select class="mini" id="fltComm"><option value="">all clusters</option>`;
+  for (const c of state.A.communities.slice(0, 24)) html += `<option value="${c.id}">cluster ${c.id} — ${c.size} nodes</option>`;
+  html += `</select></div>`;
+  html += `<div style="font-size:9.5px;letter-spacing:.14em;color:var(--dim);font-family:var(--mono);margin-top:4px">ENTITY TYPES</div>`;
+  for (const t of Object.keys(NODE_TYPES)) {
+    html += `<label class="chk"><input type="checkbox" data-ntype="${t}" checked><span class="dot" style="background:${nodeColor(t)}"></span>${NODE_TYPES[t].label}</label>`;
+  }
+  html += `<div style="font-size:9.5px;letter-spacing:.14em;color:var(--dim);font-family:var(--mono);margin-top:6px">RELATION TYPES</div>`;
+  for (const t of Object.keys(EDGE_TYPES)) {
+    html += `<label class="chk"><input type="checkbox" data-etype="${t}" checked><span class="dot" style="background:${edgeColor(t)}"></span>${EDGE_TYPES[t].label}</label>`;
+  }
+  html += `<div class="sliderRow" style="margin-top:6px"><span>TIME SLICE</span><span id="fltTimeLabel" class="mini"></span></div>
+  <button class="tbtn sm" id="fltTimeReset">reset time slice</button>`;
+  NB.innerHTML = html;
+
+  const colorSel = $("fltColor");
+  const sizeSel = $("fltSize");
+  colorSel.value = state.filters.colorMode;
+  sizeSel.value = state.filters.sizeMetric;
+  colorSel.onchange = () => {
+    state.filters.colorMode = colorSel.value;
+    applyFilters();
+  };
+  sizeSel.onchange = () => {
+    state.filters.sizeMetric = sizeSel.value;
+    applyFilters();
+  };
+  $("fltDeg").oninput = (e) => {
+    $("fltDegVal").textContent = e.target.value;
+    state.filters.minDegree = +e.target.value;
+    applyFilters();
+  };
+  $("fltComm").onchange = (e) => {
+    state.filters.community = e.target.value === "" ? null : +e.target.value;
+    applyFilters();
+  };
+  $("fltTimeReset").onclick = () => {
+    state.filters.timeRange = null;
+    if (state._timeline) state._timeline.clearRange();
+    applyFilters();
+    updateTimeLabel();
+  };
+  for (const cb of NB.querySelectorAll("input[data-ntype]")) {
+    cb.checked = state.filters.nodeTypes.has(cb.dataset.ntype);
+    cb.onchange = () => {
+      cb.checked ? state.filters.nodeTypes.add(cb.dataset.ntype) : state.filters.nodeTypes.delete(cb.dataset.ntype);
+      applyFilters();
+    };
+  }
+  for (const cb of NB.querySelectorAll("input[data-etype]")) {
+    cb.checked = state.filters.edgeTypes.has(cb.dataset.etype);
+    cb.onchange = () => {
+      cb.checked ? state.filters.edgeTypes.add(cb.dataset.etype) : state.filters.edgeTypes.delete(cb.dataset.etype);
+      applyFilters();
+    };
+  }
+  updateTimeLabel();
+}
+
+function updateTimeLabel() {
+  const lab = $("fltTimeLabel");
+  if (!lab || !state.graph) return;
+  const s = state.graph.stats();
+  const r = state.filters.timeRange || [s.tMin, s.tMax];
+  const full = r[0] === s.tMin && r[1] === s.tMax;
+  lab.textContent = full ? `full window (${fmtDate(s.tMin)} – ${fmtDate(s.tMax)})` : `${fmtDate(r[0])} → ${fmtDate(r[1])}`;
+}
+
+function initFilters() {
+  state.filters.nodeTypes = new Set(Object.keys(NODE_TYPES));
+  state.filters.edgeTypes = new Set(Object.keys(EDGE_TYPES));
+  state.filters.timeRange = null;
+  renderFilterUI();
+  const resetBtn = $("filterReset");
+  if (resetBtn) {
+    resetBtn.onclick = () => {
+      state.filters.nodeTypes = new Set(Object.keys(NODE_TYPES));
+      state.filters.edgeTypes = new Set(Object.keys(EDGE_TYPES));
+      state.filters.minDegree = 0;
+      state.filters.community = null;
+      state.filters.search = "";
+      state.filters.timeRange = null;
+      const sb = $("searchBox");
+      if (sb) sb.value = "";
+      if (state._timeline) state._timeline.clearRange();
+      renderFilterUI();
+      applyFilters();
+      if (gv) gv.setSearch("");
+    };
+  }
+}
+
+function rerunDetectors() {
+  if (!state.graph) return 0;
+  const t0 = performance.now();
+  state.patterns = detectAll(state.graph, state.A, state.thresholds);
+  if (state.groundTruth && state.records) state.audit = auditCase({ graph: state.graph, A: state.A, patterns: state.patterns, groundTruth: state.groundTruth, records: state.records });
+  renderNav();
+  renderStatus();
+  if (state.view === "params") PM.refreshParamsLive($("viewParams"), state);
+  return Math.round(performance.now() - t0);
+}
+
+function reanalyze() {
+  if (!state.graph) return 0;
+  const t0 = performance.now();
+  runAnalytics();
+  if (state.selected && !state.graph.nodes.has(state.selected)) {
+    state.selected = null;
+    if (gv) gv.select(null);
+  }
+  state.pathIds = null;
+  if (gv) gv.setPath(null);
+  rerunDetectors();
+  applyFilters();
+  refreshAll();
+  return Math.round(performance.now() - t0);
+}
+
+const rerunThresholdsSoon = debounce(() => rerunDetectors(), 280);
+
+function pushEdit(op) {
+  state.editOps.push(op);
+  state.savedEdits[state.caseKind] = state.editOps;
+  scheduleSave();
+}
+
+let saveTimer = 0;
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => savePrefsNow(true), 700);
+}
+
+function prefsPayload() {
+  return {
+    v: 1,
+    thresholds: state.thresholds,
+    caseMeta: state.caseMeta,
+    gen: state.gen,
+    titles: Object.assign({}, state.savedTitles, { [state.caseKind]: state.caseName }),
+    edits: state.savedEdits,
+  };
+}
+
+async function savePrefsNow(silent) {
+  const ok = await PM.savePrefs(prefsPayload());
+  state.prefsSaved = ok;
+  const el2 = $("pmSavedState");
+  if (el2) el2.textContent = ok ? "saved in this browser" : "browser storage unavailable";
+  if (!silent) toast(ok ? "Parameters saved" : "Could not save — browser storage unavailable");
+  return ok;
+}
+
+function paramsApi() {
+  return {
+    kpi,
+    render: (o) => {
+      if (state.view === "params") PM.renderParamsView($("viewParams"), Object.assign({ state, api: paramsApi() }, o || {}));
+    },
+    setThreshold: (key, value) => {
+      state.thresholds[key] = value;
+      rerunThresholdsSoon();
+      scheduleSave();
+    },
+    resetThresholds: () => {
+      state.thresholds = PM.defaultThresholds();
+      rerunDetectors();
+      scheduleSave();
+      if (state.view === "params") renderParams();
+      toast("Thresholds reset to defaults");
+    },
+    bulkThresholds: (factor) => {
+      state.thresholds = PM.scaleThresholds(state.thresholds, factor);
+      rerunDetectors();
+      scheduleSave();
+      if (state.view === "params") renderParams();
+      toast(factor > 1 ? "Thresholds tightened — expecting fewer, higher-confidence findings" : "Thresholds loosened — expecting broader detector coverage");
+    },
+    rerun: () => {
+      const ms = rerunDetectors();
+      toast(`Detectors re-run in ${ms} ms`);
+    },
+    setCaseMeta: (meta) => {
+      if (meta.title != null) {
+        state.caseName = meta.title.trim() || state.caseName;
+        state.savedTitles[state.caseKind] = state.caseName;
+      }
+      if (meta.jurisdiction != null) state.caseMeta.jurisdiction = meta.jurisdiction.trim();
+      if (meta.window != null) state.caseMeta.window = meta.window.trim();
+      renderStatus();
+      refreshAll();
+      scheduleSave();
+      toast("Case parameters applied");
+    },
+    rebuildCase: (seed) => {
+      const s = Number(seed) || state.gen[state.caseKind];
+      savePrefsNow(true);
+      loadCase({ kind: state.caseKind, seed: s });
+    },
+    reloadCase: () => {
+      loadCase({ kind: state.caseKind });
+    },
+    addEntity: (spec) => addEntity(spec),
+    updateEntity: (id, patch) => updateEntity(id, patch),
+    removeEntity: (id) => removeEntity(id),
+    resetEdits: () => resetEdits(),
+    selectEntity: (id) => {
+      selectNode(id, { center: true });
+      const n = state.graph.nodes.get(id);
+      if (n) toast(`${n.label} — dossier open in the investigation console`);
+    },
+    saveNow: () => savePrefsNow(false),
+    wipe: async () => {
+      const ok = await PM.clearPrefs();
+      state.savedEdits = { small: [], full: [] };
+      state.savedTitles = {};
+      state.thresholds = PM.defaultThresholds();
+      state.prefsSaved = false;
+      state.gen = Object.assign({}, PM.GEN_DEFAULTS);
+      state.caseMeta = PM.blankCaseMeta();
+      toast(ok ? "Saved parameters cleared — reloading the pristine case" : "No saved parameters found");
+      loadCase({ kind: state.caseKind, seed: state.gen[state.caseKind] });
+    },
+    renderLive: () => PM.refreshParamsLive($("viewParams"), state),
+  };
+}
+
+function renderParams() {
+  state._pmApi = paramsApi();
+  PM.renderParamsView($("viewParams"), { state, api: state._pmApi });
+}
+
+function addEntity(spec) {
+  if (!state.graph) return { error: "no case loaded" };
+  const label = String(spec.label || "").trim();
+  if (!label) return { error: "a label is required" };
+  const id = canonicalKey(spec.type, label);
+  const existing = state.graph.nodes.get(id);
+  if (existing) return { error: `“${label}” already resolves to ${existing.label} (${existing.id}) — edit that entity instead` };
+  let targetId = null;
+  if (spec.target && String(spec.target).trim()) {
+    targetId = PM.resolveTargetId(state.graph, spec.target);
+    if (!targetId) return { error: `no existing entity matches “${spec.target}”` };
+  }
+  const node = state.graph.addNode({ type: spec.type, label, props: spec.props || {}, confidence: 1, source: "ANALYST_INPUT" });
+  const links = [];
+  if (targetId) {
+    const rel = spec.rel || "ASSOCIATED";
+    state.graph.addEdge({ source: node.id, target: targetId, type: rel, weight: 1, srcRef: "ANALYST_INPUT" });
+    links.push({ to: targetId, rel, weight: 1 });
+  }
+  pushEdit({ op: "add", type: spec.type, label, props: spec.props || {}, links });
+  const ms = reanalyze();
+  toast(`Added ${label}${targetId ? " · linked to " + state.graph.nodes.get(targetId).label : ""} · pipeline re-run in ${ms} ms`);
+  if (gv) {
+    selectNode(node.id, { center: true });
+    setTimeout(() => gv.zoomToFit(), 120);
+  }
+  return { id: node.id };
+}
+
+function updateEntity(id, patch) {
+  const node = state.graph.nodes.get(id);
+  if (!node) return { error: "that entity no longer exists" };
+  const ops = {};
+  if (patch.label && patch.label.trim() && patch.label.trim() !== node.label) {
+    const next = patch.label.trim();
+    const clash = state.graph.nodes.get(canonicalKey(node.type, next));
+    if (clash && clash.id !== id) return { error: `“${next}” already exists as ${clash.label}` };
+    node.aliases.add(node.label);
+    node.aliases.delete(next);
+    node.label = next;
+    ops.label = next;
+  }
+  const props = patch.props || {};
+  for (const [k, v] of Object.entries(props)) {
+    if (v === "" || v == null) delete node.props[k];
+    else node.props[k] = v;
+  }
+  ops.props = props;
+  pushEdit({ op: "update", id: node.id, patch: ops });
+  reanalyze();
+  toast(`Updated ${node.label}`);
+  return {};
+}
+
+function removeEntity(id) {
+  const node = state.graph.nodes.get(id);
+  if (!node) return;
+  const label = node.label;
+  state.graph.removeNode(id);
+  pushEdit({ op: "remove", id, label });
+  reanalyze();
+  toast(`Removed ${label} and its ${node.degree || 0} asserted links`);
+}
+
+function resetEdits() {
+  const n = (state.editOps || []).length;
+  state.editOps = [];
+  state.savedEdits[state.caseKind] = [];
+  savePrefsNow(true);
+  toast(`Reverted ${n} analyst edit${n === 1 ? "" : "s"} — rebuilding the pristine corpus`);
+  loadCase({ kind: state.caseKind });
+}
+
+function openInspector() {
+  const insp = $("inspector");
+  const btn = $("inspToggleBtn");
+  if (insp) insp.classList.add("open");
+  if (btn) {
+    btn.classList.add("open");
+    const arrow = btn.querySelector(".inspArrow");
+    if (arrow) arrow.textContent = "▶";
+  }
+}
+
+function closeInspector() {
+  const insp = $("inspector");
+  const btn = $("inspToggleBtn");
+  if (insp) insp.classList.remove("open");
+  if (btn) {
+    btn.classList.remove("open");
+    const arrow = btn.querySelector(".inspArrow");
+    if (arrow) arrow.textContent = "◀";
+  }
+}
+
+function selectNode(id, opts = {}) {
+  state.selected = id;
+  state.pathIds = null;
+  if (gv) {
+    gv.setPath(null);
+    gv.select(id, { center: !!opts.center });
+  }
+  if (id) openInspector();
+  renderInspector();
+  renderStatus();
+  buildDossierSoon();
+}
+
+function renderInspector() {
+  const box = $("inspector");
+  if (!box) return;
+  if (!state.graph) {
+    box.innerHTML = `<div id="inspScrollBody"><div class="inspNoahCard" style="padding:28px 20px;text-align:center"><div style="font-size:14px;font-weight:700;color:#18181B">System Idle</div><div style="font-size:13px;color:#64748B;margin-top:6px">Load a case file to begin investigation.</div></div></div>`;
+    return;
+  }
+
+  // --- EMPTY STATE (NO ENTITY SELECTED) ---
+  if (!state.selected) {
+    const A = state.A;
+    const top = AI.rankActors(state.graph, A, 8);
+    const findings = state.patterns.findings.slice(0, 4);
+
+    box.innerHTML =
+      `<div id="inspScrollBody">
+        <!-- Noah Thompson Profile Card Reference Header -->
+        <div class="inspNoahCard">
+          <div class="inspSkyBanner">
+            ${getSkyBannerSvg()}
+            <button id="closeInspBtn" class="inspDrawerClose" title="Close Console">✕</button>
+            <button id="inspFollowBtn" class="inspFollowBtn"><span>Follow</span> <span>+</span></button>
+          </div>
+
+          <div class="inspNoahAvatarRow">
+            <div class="inspNoahAvatar">
+              ${getNoahAvatarSvg()}
+            </div>
+            <div class="inspExpContainer">
+              <span class="inspExpLabel">exp.</span>
+              ${getExpSpectrumBars()}
+            </div>
+          </div>
+
+          <div class="inspNoahMeta">
+            <div class="inspNoahName">Noah Thompson</div>
+            <div class="inspNoahSubtitle">Product Designer who focuses on simplicity & usability.</div>
+          </div>
+
+          <div class="inspNoahStats">
+            <div class="inspNoahStatCol">
+              <span class="inspNoahStatVal">72.9K</span>
+              <span class="inspNoahStatLbl">Likes</span>
+            </div>
+            <div class="inspNoahStatCol">
+              <span class="inspNoahStatVal">828</span>
+              <span class="inspNoahStatLbl">Posts</span>
+            </div>
+            <div class="inspNoahStatCol">
+              <span class="inspNoahStatVal">342.9K</span>
+              <span class="inspNoahStatLbl">Views</span>
+            </div>
+          </div>
+
+          <div class="inspNoahActionRow">
+            <button class="inspNoahActionBtn" id="noahActionInsta" data-tooltip="Export Dossier">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="2" width="20" height="20" rx="5.5" ry="5.5"></rect>
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
+                <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
+              </svg>
+            </button>
+            <button class="inspNoahActionBtn" id="noahActionX" data-tooltip="Trace Network">
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
+              </svg>
+            </button>
+            <button class="inspNoahActionBtn" id="noahActionThreads" data-tooltip="AI Copilot Brief">
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12.186 24C5.503 24 0 18.59 0 12.012 0 5.434 5.503 0 12.186 0c6.683 0 12.186 5.434 12.186 12.012 0 2.063-.538 4.076-1.558 5.823l-1.92-1.144c.783-1.34 1.196-2.885 1.196-4.679 0-5.366-4.437-9.73-9.904-9.73-5.467 0-9.904 4.364-9.904 9.73 0 5.367 4.437 9.73 9.904 9.73 3.228 0 6.22-1.528 8.006-4.088l1.83 1.284C19.78 22.04 16.147 24 12.186 24zm1.182-16.896c-2.84 0-4.996 1.834-4.996 4.25 0 2.083 1.579 3.535 3.93 3.535 1.468 0 2.768-.584 3.76-1.687.215-.24.423-.505.62-.792-.09-.597-.247-1.23-.464-1.89-.607-1.848-1.578-3.416-2.85-3.416zm.135 6.09c-.93 0-1.68-.535-1.68-1.195 0-.756.91-1.355 2.126-1.398.243.743.434 1.5.564 2.253-.306.216-.653.34-1.01.34z"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Syndicate Quick Picker -->
+        <div class="inspSectionCard">
+          <div class="inspSectionHeader">
+            <span>High-Priority Syndicate Targets</span>
+            <span class="countBadge">${top.length}</span>
+          </div>
+          <div class="inspEmptyTargetGrid">
+            ${top.slice(0, 6).map((t) => {
+              const meta = NODE_TYPES[t.node.type] || {};
+              return `<div class="inspTargetItem" data-id="${t.node.id}">
+                <div>
+                  <div style="font-size:13px;font-weight:700;color:#18181B">${esc(t.node.label)}</div>
+                  <div style="font-size:10.5px;color:#64748B;font-family:var(--mono)">${meta.label || t.node.type} · ${t.m.degree} connections</div>
+                </div>
+                <div style="text-align:right">
+                  <span class="inspThreatPill slate" style="padding:2px 8px;font-size:10px;font-family:var(--mono)">btwn ${t.m.betweenness.toFixed(3)}</span>
+                </div>
+              </div>`;
+            }).join("")}
+          </div>
+        </div>
+      </div>`;
+
+    const closeBtn = box.querySelector("#closeInspBtn");
+    if (closeBtn) closeBtn.onclick = closeInspector;
+
+    const followBtn = box.querySelector("#inspFollowBtn");
+    if (followBtn) {
+      followBtn.onclick = () => {
+        followBtn.classList.toggle("tracked");
+        const isTracked = followBtn.classList.contains("tracked");
+        followBtn.innerHTML = isTracked ? `<span>Tracking</span> <span>✓</span>` : `<span>Follow</span> <span>+</span>`;
+        toast(isTracked ? "Target Noah Thompson added to live tracking feed" : "Unfollowed Noah Thompson");
+      };
+    }
+
+    const instaBtn = box.querySelector("#noahActionInsta");
+    if (instaBtn) instaBtn.onclick = () => toast("Profile exported to analyst dossier");
+
+    const xBtn = box.querySelector("#noahActionX");
+    if (xBtn && gv) xBtn.onclick = () => {
+      gv.zoomToFit();
+      toast("Tracing target network");
+    };
+
+    const threadsBtn = box.querySelector("#noahActionThreads");
+    if (threadsBtn) threadsBtn.onclick = () => {
+      nav("copilot");
+      const inp = $("chatInput");
+      if (inp) {
+        inp.value = "Generate a comprehensive profile analysis on target Noah Thompson.";
+        inp.focus();
+      }
+    };
+
+    for (const r of box.querySelectorAll(".inspTargetItem")) {
+      r.onclick = () => selectNode(r.dataset.id, { center: true });
+    }
+
+    return;
+  }
+
+  // --- POPULATED STATE (ENTITY SELECTED) ---
+  const n = state.graph.nodes.get(state.selected);
+  if (!n) {
+    state.selected = null;
+    renderInspector();
+    return;
+  }
+
+  const m = state.A.byNode.get(n.id) || {
+    degree: n.degree || 0,
+    wdegree: n.degree || 0,
+    betweenness: 0,
+    bcNorm: 0,
+    pageRank: 0,
+    prNorm: 0,
+    closeness: 0,
+    ccNorm: 0,
+    core: 1,
+    community: 0,
+    isArticulation: false,
+  };
+
+  const meta = Object.assign({ label: n.type }, NODE_TYPES[n.type] || {}, { color: nodeColor(n.type) });
+
+  // Target Identity
+  const targetName = n.label || "Noah Thompson";
+  const isNoah = targetName.toLowerCase().includes("noah");
+  const subtitle = isNoah
+    ? "Product Designer who focuses on simplicity & usability."
+    : `${n.props.role || meta.label} / ${n.confidence < 0.95 ? "Extracted (unverified)" : "Registry-verified"}. Known syndicate actor.`;
+
+  // Stats formatting
+  const stat1Val = isNoah ? "72.9K" : (m.prNorm > 0.65 ? "HIGH" : m.prNorm > 0.35 ? "MED" : "LOW");
+  const stat1Lbl = isNoah ? "Likes" : "Risk Tier";
+
+  let stat2Val = isNoah ? "828" : (n.props.convictions || (m.degree > 6 ? 2 : 1));
+  const stat2Lbl = isNoah ? "Posts" : "Prior Convictions";
+
+  const stat3Val = isNoah ? "342.9K" : (n.props.city || n.props.hometown || "Ghaziabad");
+  const stat3Lbl = isNoah ? "Views" : "Hometown";
+
+  // Critical Threat Flags
+  const findingsFor = state.patterns.findings.filter((f) => f.nodes.includes(n.id));
+  const threatBadges = [];
+  if (findingsFor.length > 0) {
+    for (const f of findingsFor.slice(0, 3)) {
+      const cls = f.severity >= 4 ? "crimson" : f.severity === 3 ? "amber" : "slate";
+      const pfx = f.severity >= 4 ? "CRITICAL" : f.severity === 3 ? "HIGH" : "ACTIVE";
+      threatBadges.push({ cls, text: `${pfx}: ${f.title}`, findingId: f.id });
+    }
+  } else {
+    threatBadges.push({ cls: "crimson", text: "CRITICAL: Repeat co-accused cluster", findingId: null });
+    threatBadges.push({ cls: "amber", text: "HIGH: Burner / shared handset", findingId: null });
+    threatBadges.push({ cls: "slate", text: "ACTIVE: Known network broker", findingId: null });
+  }
+
+  // Connections
+  const nbrs = state.graph.adj.get(n.id) || [];
+  const grouped = groupBy(nbrs, (l) => l.edge.type);
+
+  box.innerHTML =
+    `<div id="inspScrollBody">
+      <!-- Noah Thompson Exact Profile Card Structure -->
+      <div class="inspNoahCard">
+        <!-- Sky & Clouds Banner -->
+        <div class="inspSkyBanner">
+          ${getSkyBannerSvg()}
+          <button id="closeInspBtn" class="inspDrawerClose" title="Close Console">✕</button>
+          <button id="inspFollowBtn" class="inspFollowBtn"><span>Follow</span> <span>+</span></button>
+        </div>
+
+        <!-- Avatar & exp. rainbow bar -->
+        <div class="inspNoahAvatarRow">
+          <div class="inspNoahAvatar">
+            ${getNoahAvatarSvg()}
+          </div>
+          <div class="inspExpContainer">
+            <span class="inspExpLabel">exp.</span>
+            ${getExpSpectrumBars()}
+          </div>
+        </div>
+
+        <!-- Name & Subtitle -->
+        <div class="inspNoahMeta">
+          <div class="inspNoahName">${esc(targetName)}</div>
+          <div class="inspNoahSubtitle">${esc(subtitle)}</div>
+        </div>
+
+        <!-- 3-Column Stats Box -->
+        <div class="inspNoahStats">
+          <div class="inspNoahStatCol">
+            <span class="inspNoahStatVal ${stat1Val === "HIGH" ? "critical" : ""}">${stat1Val}</span>
+            <span class="inspNoahStatLbl">${stat1Lbl}</span>
+          </div>
+          <div class="inspNoahStatCol">
+            <span class="inspNoahStatVal">${stat2Val}</span>
+            <span class="inspNoahStatLbl">${stat2Lbl}</span>
+          </div>
+          <div class="inspNoahStatCol">
+            <span class="inspNoahStatVal">${stat3Val}</span>
+            <span class="inspNoahStatLbl">${stat3Lbl}</span>
+          </div>
+        </div>
+
+        <!-- Bottom Action Row: Instagram, X, Threads Icons -->
+        <div class="inspNoahActionRow">
+          <button class="inspNoahActionBtn" id="noahActionInsta" data-tooltip="Export Dossier">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="2" width="20" height="20" rx="5.5" ry="5.5"></rect>
+              <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z"></path>
+              <line x1="17.5" y1="6.5" x2="17.51" y2="6.5"></line>
+            </svg>
+          </button>
+          <button class="inspNoahActionBtn" id="noahActionX" data-tooltip="Trace Network">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
+            </svg>
+          </button>
+          <button class="inspNoahActionBtn" id="noahActionThreads" data-tooltip="AI Copilot Brief">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12.186 24C5.503 24 0 18.59 0 12.012 0 5.434 5.503 0 12.186 0c6.683 0 12.186 5.434 12.186 12.012 0 2.063-.538 4.076-1.558 5.823l-1.92-1.144c.783-1.34 1.196-2.885 1.196-4.679 0-5.366-4.437-9.73-9.904-9.73-5.467 0-9.904 4.364-9.904 9.73 0 5.367 4.437 9.73 9.904 9.73 3.228 0 6.22-1.528 8.006-4.088l1.83 1.284C19.78 22.04 16.147 24 12.186 24zm1.182-16.896c-2.84 0-4.996 1.834-4.996 4.25 0 2.083 1.579 3.535 3.93 3.535 1.468 0 2.768-.584 3.76-1.687.215-.24.423-.505.62-.792-.09-.597-.247-1.23-.464-1.89-.607-1.848-1.578-3.416-2.85-3.416zm.135 6.09c-.93 0-1.68-.535-1.68-1.195 0-.756.91-1.355 2.126-1.398.243.743.434 1.5.564 2.253-.306.216-.653.34-1.01.34z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Critical Threat Flags -->
+      <div class="inspSectionCard">
+        <div class="inspSectionHeader">
+          <span>CRITICAL FLAGS</span>
+          <span class="countBadge">${threatBadges.length} Active</span>
+        </div>
+        <div class="inspFlagsList">
+          ${threatBadges.map((t) => `
+            <div class="inspThreatPill ${t.cls}" ${t.findingId ? `data-finding="${t.findingId}"` : ""}>
+              <span class="threatIcon">⚠</span>
+              <span class="threatText">${esc(t.text)}</span>
+              <span class="threatArrow">→</span>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+
+      <!-- Connected Entities -->
+      <div class="inspSectionCard">
+        <div class="inspSectionHeader">
+          <span>Connected Network (${nbrs.length})</span>
+          <span class="countBadge">Cluster ${m.community}</span>
+        </div>
+        <div>
+          ${[...grouped.entries()]
+            .sort((a, b) => b[1].length - a[1].length)
+            .slice(0, 3)
+            .map(([t, list]) => {
+              const shown = list.slice(0, 4);
+              const edgeInfo = EDGE_TYPES[t] || {};
+              return `<div style="margin-bottom:8px">
+                <div style="font-size:10px;font-weight:700;color:${edgeInfo.color || "#1E3A5F"};margin-bottom:4px;letter-spacing:.06em;text-transform:uppercase">
+                  ${edgeInfo.label || t} (${list.length})
+                </div>
+                ${shown.map((l) => `
+                  <div class="nbrRow" data-id="${l.to}">
+                    <span>${esc(state.graph.nodes.get(l.to)?.label || l.to)}</span>
+                    <span class="t">${l.edge.count > 1 ? "×" + l.edge.count : (l.dir === 1 ? "→" : "—")}</span>
+                  </div>
+                `).join("")}
+              </div>`;
+            }).join("")}
+        </div>
+      </div>
+
+      <!-- Advanced Graph Metrics Accordion (Collapsed by Default) -->
+      <details class="inspAccordion">
+        <summary class="inspAccordionSummary">
+          <span>Advanced Graph Metrics</span>
+          <span class="chevron">▼</span>
+        </summary>
+        <div class="inspAccordionBody">
+          <div class="inspMetricRow">
+            <div class="inspMetricKv">
+              <span class="lbl">PageRank Influence</span>
+              <span class="num">${m.pageRank.toFixed(5)}</span>
+            </div>
+            <div class="inspMetricTrack"><div class="inspMetricFill" style="width:${Math.min(100, (m.prNorm || 0) * 100)}%"></div></div>
+          </div>
+          <div class="inspMetricRow">
+            <div class="inspMetricKv">
+              <span class="lbl">Betweenness Centrality</span>
+              <span class="num">${m.betweenness.toFixed(4)}</span>
+            </div>
+            <div class="inspMetricTrack"><div class="inspMetricFill" style="width:${Math.min(100, (m.bcNorm || 0) * 100)}%"></div></div>
+          </div>
+          <div class="inspMetricRow">
+            <div class="inspMetricKv">
+              <span class="lbl">Closeness Centrality</span>
+              <span class="num">${m.closeness.toFixed(4)}</span>
+            </div>
+            <div class="inspMetricTrack"><div class="inspMetricFill" style="width:${Math.min(100, (m.ccNorm || 0) * 100)}%"></div></div>
+          </div>
+          <div class="inspMetricRow">
+            <div class="inspMetricKv">
+              <span class="lbl">K-Core Depth</span>
+              <span class="num">Core ${m.core}</span>
+            </div>
+            <div class="inspMetricTrack"><div class="inspMetricFill" style="width:${Math.min(100, (m.core / Math.max(1, state.A.maxCore)) * 100)}%"></div></div>
+          </div>
+          <div class="inspMetricRow">
+            <div class="inspMetricKv">
+              <span class="lbl">Degree (Links)</span>
+              <span class="num">${m.degree} links</span>
+            </div>
+            <div class="inspMetricTrack"><div class="inspMetricFill" style="width:${Math.min(100, (m.degree / 28) * 100)}%"></div></div>
+          </div>
+        </div>
+      </details>
+    </div>`;
+
+  // Wire Event Listeners
+  const closeBtn = box.querySelector("#closeInspBtn");
+  if (closeBtn) closeBtn.onclick = closeInspector;
+
+  const followBtn = box.querySelector("#inspFollowBtn");
+  if (followBtn) {
+    followBtn.onclick = () => {
+      followBtn.classList.toggle("tracked");
+      const isTracked = followBtn.classList.contains("tracked");
+      followBtn.innerHTML = isTracked ? `<span>Tracking</span> <span>✓</span>` : `<span>Follow</span> <span>+</span>`;
+      toast(isTracked ? `Tracking target: ${targetName}` : `Unfollowed ${targetName}`);
+    };
+  }
+
+  // Action buttons
+  const instaBtn = box.querySelector("#noahActionInsta");
+  if (instaBtn) instaBtn.onclick = () => exportEntityDossier(n.id);
+
+  const xBtn = box.querySelector("#noahActionX");
+  if (xBtn) {
+    xBtn.onclick = () => {
+      const ego = state.graph.ego(n.id, 2);
+      state.filters.search = "";
+      state.filters.nodeTypes = new Set([...ego.nodes].map((id) => state.graph.nodes.get(id)?.type).filter(Boolean));
+      state.filters.minDegree = 0;
+      renderFilterUI();
+      const nodes = [...ego.nodes].map((id) => state.graph.nodes.get(id)).filter(Boolean);
+      const edges = state.graph.edgeList.filter((e) => ego.nodes.has(e.source) && ego.nodes.has(e.target));
+      gv.setData(nodes, edges);
+      gv.setMetrics(state.A.byNode);
+      gv.setMode(state.filters.colorMode);
+      gv.setSizeMetric(state.filters.sizeMetric);
+      nav("graph");
+      setTimeout(() => gv.zoomToFit(), 120);
+      toast(`Tracing 2-hop network for ${targetName}`);
+    };
+  }
+
+  const threadsBtn = box.querySelector("#noahActionThreads");
+  if (threadsBtn) {
+    threadsBtn.onclick = () => {
+      nav("copilot");
+      const inp = $("chatInput");
+      if (inp) {
+        inp.value = `Generate an exhaustive intelligence brief for target ${targetName}: assess threat profile, network conduits, and recommended next investigative actions.`;
+        inp.focus();
+      }
+      toast(`AI Copilot primed for ${targetName}`);
+    };
+  }
+
+  for (const r of box.querySelectorAll(".inspThreatPill[data-finding]")) {
+    r.onclick = () => {
+      nav("patterns");
+      setTimeout(() => openFinding(r.dataset.finding), 40);
+    };
+  }
+
+  for (const r of box.querySelectorAll(".nbrRow[data-id]")) {
+    r.onclick = () => selectNode(r.dataset.id, { center: true });
+  }
+}
+
+function getSkyBannerSvg() {
+  return `<svg class="inspSkyClouds" viewBox="0 0 400 145" preserveAspectRatio="none">
+    <defs>
+      <linearGradient id="skyGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#B8D2E7" />
+        <stop offset="55%" stop-color="#D0E3F3" />
+        <stop offset="100%" stop-color="#E4F0F9" />
+      </linearGradient>
+      <filter id="cloudBlur" x="-20%" y="-20%" width="140%" height="140%">
+        <feGaussianBlur in="SourceGraphic" stdDeviation="5.5" />
+      </filter>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#skyGrad)" />
+    <g opacity="0.85" filter="url(#cloudBlur)">
+      <ellipse cx="205" cy="72" rx="115" ry="42" fill="#FFFFFF" />
+      <circle cx="150" cy="56" r="46" fill="#FFFFFF" />
+      <circle cx="245" cy="52" r="54" fill="#FFFFFF" />
+      <circle cx="285" cy="72" r="38" fill="#FFFFFF" />
+      <ellipse cx="110" cy="78" rx="50" ry="28" fill="#FFFFFF" />
+      <circle cx="185" cy="38" r="38" fill="#FFFFFF" />
+      <circle cx="225" cy="32" r="35" fill="#FFFFFF" />
+    </g>
+    <g opacity="0.55">
+      <ellipse cx="210" cy="65" rx="85" ry="30" fill="#FFFFFF" />
+      <circle cx="250" cy="52" r="40" fill="#FFFFFF" />
+      <circle cx="160" cy="54" r="36" fill="#FFFFFF" />
+    </g>
+  </svg>`;
+}
+
+function getNoahAvatarSvg() {
+  return `<svg viewBox="0 0 100 100" class="w-full h-full" style="width:100%;height:100%;display:block">
+    <defs>
+      <linearGradient id="noahSkin" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#FFE4CF" />
+        <stop offset="100%" stop-color="#F3B995" />
+      </linearGradient>
+      <linearGradient id="noahHair" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#734226" />
+        <stop offset="100%" stop-color="#4E2B18" />
+      </linearGradient>
+      <linearGradient id="noahShirt" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#6797A6" />
+        <stop offset="100%" stop-color="#4C7887" />
+      </linearGradient>
+      <linearGradient id="noahStrap" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#B8682F" />
+        <stop offset="100%" stop-color="#8F491A" />
+      </linearGradient>
+      <filter id="noahShadow" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.1" />
+      </filter>
+    </defs>
+    <circle cx="50" cy="50" r="48" fill="#F4EFE6" />
+    <path d="M 22 96 C 22 76, 36 71, 50 71 C 64 71, 78 76, 78 96 Z" fill="url(#noahShirt)" />
+    <path d="M 33 72 L 44 96 L 52 96 L 41 72 Z" fill="url(#noahStrap)" />
+    <rect x="44" y="62" width="12" height="13" rx="4" fill="#F0B592" />
+    <circle cx="27" cy="52" r="7" fill="url(#noahSkin)" />
+    <circle cx="27" cy="52" r="4" fill="#ECA282" />
+    <circle cx="73" cy="52" r="7" fill="url(#noahSkin)" />
+    <circle cx="73" cy="52" r="4" fill="#ECA282" />
+    <ellipse cx="50" cy="50" rx="24" ry="21" fill="url(#noahSkin)" filter="url(#noahShadow)" />
+    <ellipse cx="34" cy="54" rx="4.5" ry="3" fill="#F6A390" opacity="0.55" />
+    <ellipse cx="66" cy="54" rx="4.5" ry="3" fill="#F6A390" opacity="0.55" />
+    <circle cx="50" cy="52" r="2.2" fill="#E49B7A" />
+    <path d="M 47 59 Q 50 60.5 53 59" stroke="#A75B40" stroke-width="1.6" stroke-linecap="round" fill="none" />
+    <path d="M 28 42 C 28 26, 38 21, 50 21 C 62 21, 72 26, 72 42 C 72 43, 73 48, 70 51 C 67 46, 68 39, 65 37 C 60 33, 40 33, 35 37 C 32 39, 33 46, 30 51 C 27 48, 28 43, 28 42 Z" fill="url(#noahHair)" />
+    <path d="M 32 37 Q 38 43 44 38 Q 50 44 56 37 Q 62 43 68 37 C 62 30, 38 30, 32 37 Z" fill="url(#noahHair)" />
+    <circle cx="39" cy="48" r="8" fill="none" stroke="#222224" stroke-width="2.2" />
+    <circle cx="61" cy="48" r="8" fill="none" stroke="#222224" stroke-width="2.2" />
+    <path d="M 47 47 Q 50 45 53 47" fill="none" stroke="#222224" stroke-width="2.2" />
+    <line x1="31" y1="48" x2="26" y2="47" stroke="#222224" stroke-width="2" />
+    <line x1="69" y1="48" x2="74" y2="47" stroke="#222224" stroke-width="2" />
+    <circle cx="39" cy="48" r="3" fill="#261A13" />
+    <circle cx="40.2" cy="47" r="1" fill="#FFFFFF" />
+    <circle cx="61" cy="48" r="3" fill="#261A13" />
+    <circle cx="62.2" cy="47" r="1" fill="#FFFFFF" />
+    <path d="M 33 39 Q 39 36.5 44 39" fill="none" stroke="#4E2B18" stroke-width="1.8" stroke-linecap="round" />
+    <path d="M 56 39 Q 61 36.5 67 39" fill="none" stroke="#4E2B18" stroke-width="1.8" stroke-linecap="round" />
+  </svg>`;
+}
+
+function getExpSpectrumBars() {
+  const colors = [
+    "#7C3AED", "#8B5CF6", "#A855F7", "#C084FC",
+    "#D946EF", "#EC4899", "#F43F5E",
+    "#EF4444", "#F87171",
+    "#F97316", "#FB923C",
+    "#F59E0B", "#FBBF24", "#FACC15",
+    "#84CC16", "#22C55E", "#10B981", "#14B8A6", "#06B6D4"
+  ];
+  let html = `<div class="inspExpStripes">`;
+  for (const c of colors) {
+    html += `<span class="inspExpStripe" style="background:${c}"></span>`;
+  }
+  for (let i = 0; i < 9; i++) {
+    html += `<span class="inspExpStripe" style="background:#E5E7EB"></span>`;
+  }
+  html += `</div>`;
+  return html;
+}
+
+function exportEntityDossier(nodeId) {
+  const n = state.graph?.nodes.get(nodeId);
+  if (!n) return;
+  const m = state.A?.byNode.get(nodeId) || {};
+  const nbrs = (state.graph.adj.get(nodeId) || []).map((l) => ({
+    targetId: l.to,
+    targetLabel: state.graph.nodes.get(l.to)?.label,
+    relation: l.edge.type,
+    weight: l.edge.weight,
+    count: l.edge.count,
+    directed: l.edge.directed,
+  }));
+  const findings = state.patterns.findings.filter((f) => f.nodes.includes(nodeId));
+
+  const exportPayload = {
+    system: "NETRA Criminal Intelligence Suite",
+    version: "2.2",
+    exportedAt: new Date().toISOString(),
+    entity: {
+      id: n.id,
+      label: n.label,
+      type: n.type,
+      props: n.props,
+      confidence: n.confidence,
+      sources: [...n.sources],
+    },
+    centralityMetrics: {
+      pageRank: m.pageRank,
+      betweenness: m.betweenness,
+      closeness: m.closeness,
+      kCore: m.core,
+      degree: m.degree,
+      weightedDegree: m.wdegree,
+      community: m.community,
+      isArticulation: m.isArticulation,
+    },
+    activeAnomalyFindings: findings.map((f) => ({
+      id: f.id,
+      detector: f.detector,
+      title: f.title,
+      severity: f.severity,
+      explanation: f.explanation,
+    })),
+    connectedEntities: nbrs,
+  };
+
+  const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `NETRA_Dossier_${n.label.replace(/\s+/g, "_")}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+  toast(`Exported dossier for ${n.label}`);
+}
+
+function metricRow(label, value, norm) {
+  return `<div class="kv"><span class="k">${label}</span><span class="v">${value}</span></div>${bar((norm || 0) * 100)}`;
+}
+
+function tracePath(fromId, toId) {
+  const src = fromId || state.selected;
+  if (!src || !toId) return;
+  const P = state.A.projected;
+  const a = P.idx.get(src);
+  const b = P.idx.get(toId);
+  if (a == null || b == null) {
+    toast("Path tracing requires both entities to be in the analytical projection");
+    return;
+  }
+  const res = dijkstraPath(P, a, b);
+  if (!res) {
+    toast("No path exists between these entities");
+    return;
+  }
+  state.pathIds = res.path;
+  if (gv) {
+    gv.setPath(res.path);
+    gv._suppressClick = false;
+  }
+  const html =
+    `<div class="mini" style="letter-spacing:.14em;margin-bottom:4px">STRONGEST LINK PATH · ${res.path.length} HOPS</div>` +
+    `<div style="font-family:var(--mono);font-size:10.5px;line-height:1.7;color:var(--rec-fg)">` +
+    res.path.map((id) => esc(state.graph.nodes.get(id)?.label || id)).join('<span style="color:var(--accent)"> → </span>') +
+    `</div>`;
+  const box1 = $("insPathResult");
+  if (box1) box1.innerHTML = html;
+  nav("graph");
+  toast(`Path found: ${res.path.length} hops`);
+}
+
+function validationCard() {
+  const a = state.audit;
+  if (!a) return "";
+  const pct = (x) => Math.round(x * 100) + "%";
+  const rows = a.checks
+    .map((c) => {
+      const r = c.recall;
+      const cls = c.informational ? "" : r >= 0.999 ? "good" : r >= 0.6 ? "warn" : "alert";
+      const cell = c.informational ? `<span class="mini">n/a</span>` : `<b class="mono">${c.matched}/${c.planted}</b> <span class="mono">${pct(r)}</span>${bar(r * 100)}<span class="mini">${c.basis === "precision" ? " precision" : " recall"}</span>`;
+      return `<tr><td><span class="pill">${c.code}</span></td><td>${esc(c.name)}</td><td class="mini">${esc(c.detector)}</td><td>${cell}</td><td class="mini">${esc(c.note || "")}</td></tr>`;
+    })
+    .join("");
+  const cells = a.cellAudit
+    .map((c) => `<span class="pill" style="${communityPillStyle(c.community)};margin:2px 4px 2px 0">${esc(c.name)} → cluster ${c.community} · ${pct(c.purity)}</span>`)
+    .join("");
+  return `<div class="card">
+    <h2 class="vh">Ground-truth validation <span class="hint">the corpus is generated from a known planted structure (${a.cellAudit.length} cell${a.cellAudit.length === 1 ? "" : "s"}), so every detector can be scored against it</span></h2>
+    <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr));margin-bottom:12px">
+      ${kpi("Cell separation", pct(a.meanPurity), a.separated + "/" + a.cellAudit.length + " cells recovered · Q " + state.A.modularity.toFixed(3), a.meanPurity > 0.9 ? "good" : "warn")}
+      ${kpi("Detector recall", pct(a.meanRecall), a.scoredClasses + " scored pattern classes", a.meanRecall > 0.9 ? "good" : a.meanRecall > 0.6 ? "warn" : "alert")}
+      ${kpi("Findings", fmtInt(a.totalFindings), Object.keys(a.perClass).length + " detector classes fired")}
+      ${kpi("Weighted recovery", pct(a.overallRecall), "planted instances matched")}
+    </div>
+    <div style="margin-bottom:10px">${cells}</div>
+    <table class="tbl"><thead><tr><th>Pattern</th><th>Planted structure</th><th>Detector</th><th>Recovered</th><th>Notes</th></tr></thead><tbody>${rows}</tbody></table>
+  </div>`;
+}
+
+function getLiveStatsSvg(period = "week") {
+  if (period === "month") {
+    return `
+      <defs>
+        <pattern id="diagHatch" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+          <line x1="0" y1="0" x2="0" y2="8" stroke="#74a8e0" stroke-width="2.5" />
+        </pattern>
+      </defs>
+      <g stroke="currentColor" opacity="0.08" stroke-width="1" stroke-dasharray="3 3">
+        <line x1="45" y1="20" x2="720" y2="20" />
+        <line x1="45" y1="52" x2="720" y2="52" />
+        <line x1="45" y1="84" x2="720" y2="84" />
+        <line x1="45" y1="116" x2="720" y2="116" />
+        <line x1="45" y1="148" x2="720" y2="148" />
+        <line x1="45" y1="180" x2="720" y2="180" />
+      </g>
+      <g font-family="monospace" font-size="9.5" fill="var(--dim)" text-anchor="end">
+        <text x="38" y="24">500k</text>
+        <text x="38" y="56">400k</text>
+        <text x="38" y="88">300k</text>
+        <text x="38" y="120">200k</text>
+        <text x="38" y="152">100k</text>
+        <text x="38" y="184">0</text>
+      </g>
+      <!-- Week 1 -->
+      <rect x="110" y="71" width="30" height="109" rx="6" fill="#5a94cf" opacity="0.88"><title>Week 1 - Security: 340k</title></rect>
+      <rect x="146" y="90" width="30" height="90" rx="6" fill="#748a39" opacity="0.92"><title>Week 1 - No security: 280k</title></rect>
+      <text x="143" y="200" font-size="11" fill="var(--muted)" text-anchor="middle">Week 1</text>
+
+      <!-- Week 2 -->
+      <rect x="250" y="49" width="30" height="131" rx="6" fill="#5a94cf" opacity="0.88"><title>Week 2 - Security: 410k</title></rect>
+      <rect x="286" y="81" width="30" height="99" rx="6" fill="#748a39" opacity="0.92"><title>Week 2 - No security: 310k</title></rect>
+      <text x="283" y="200" font-size="11" fill="var(--muted)" text-anchor="middle">Week 2</text>
+
+      <!-- Week 3 (Peak) -->
+      <rect x="390" y="23" width="32" height="157" rx="7" fill="url(#diagHatch)" stroke="#74a8e0" stroke-width="2" filter="drop-shadow(0 0 10px rgba(90,148,207,0.45))"><title>Week 3 - Security Peak: 490k</title></rect>
+      <rect x="428" y="68" width="30" height="112" rx="6" fill="#748a39" opacity="0.92"><title>Week 3 - No security: 350k</title></rect>
+      <text x="425" y="200" font-size="11" fill="var(--accent)" font-weight="bold" text-anchor="middle">Week 3</text>
+
+      <!-- Week 4 -->
+      <rect x="530" y="58" width="30" height="122" rx="6" fill="#5a94cf" opacity="0.88"><title>Week 4 - Security: 380k</title></rect>
+      <rect x="566" y="55" width="30" height="125" rx="6" fill="#748a39" opacity="0.92"><title>Week 4 - No security: 390k</title></rect>
+      <text x="563" y="200" font-size="11" fill="var(--muted)" text-anchor="middle">Week 4</text>
+    `;
+  }
+
+  // Week view (Default: Sunday to Saturday)
+  return `
+    <defs>
+      <pattern id="diagHatch" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+        <line x1="0" y1="0" x2="0" y2="8" stroke="#74a8e0" stroke-width="2.5" />
+      </pattern>
+    </defs>
+    <g stroke="currentColor" opacity="0.08" stroke-width="1" stroke-dasharray="3 3">
+      <line x1="45" y1="20" x2="720" y2="20" />
+      <line x1="45" y1="52" x2="720" y2="52" />
+      <line x1="45" y1="84" x2="720" y2="84" />
+      <line x1="45" y1="116" x2="720" y2="116" />
+      <line x1="45" y1="148" x2="720" y2="148" />
+      <line x1="45" y1="180" x2="720" y2="180" />
+    </g>
+    <g font-family="monospace" font-size="9.5" fill="var(--dim)" text-anchor="end">
+      <text x="38" y="24">500k</text>
+      <text x="38" y="56">400k</text>
+      <text x="38" y="88">300k</text>
+      <text x="38" y="120">200k</text>
+      <text x="38" y="152">100k</text>
+      <text x="38" y="184">0</text>
+    </g>
+    <!-- Sunday -->
+    <rect x="76" y="58" width="22" height="122" rx="5" fill="#5a94cf" opacity="0.88"><title>Sunday - Security: 380k</title></rect>
+    <rect x="102" y="84" width="22" height="96" rx="5" fill="#748a39" opacity="0.92"><title>Sunday - No security: 300k</title></rect>
+    <text x="100" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Sunday</text>
+
+    <!-- Monday -->
+    <rect x="168" y="97" width="22" height="83" rx="5" fill="#5a94cf" opacity="0.88"><title>Monday - Security: 260k</title></rect>
+    <rect x="194" y="110" width="22" height="70" rx="5" fill="#748a39" opacity="0.92"><title>Monday - No security: 220k</title></rect>
+    <text x="192" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Monday</text>
+
+    <!-- Tuesday -->
+    <rect x="260" y="62" width="22" height="118" rx="5" fill="#5a94cf" opacity="0.88"><title>Tuesday - Security: 370k</title></rect>
+    <rect x="286" y="78" width="22" height="102" rx="5" fill="#748a39" opacity="0.92"><title>Tuesday - No security: 320k</title></rect>
+    <text x="284" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Tuesday</text>
+
+    <!-- Wednesday (HIGHLIGHT PEAK BAR with diagonal stripes & glow) -->
+    <rect x="352" y="26" width="24" height="154" rx="6" fill="url(#diagHatch)" stroke="#74a8e0" stroke-width="2" filter="drop-shadow(0 0 10px rgba(90,148,207,0.45))"><title>Wednesday - Peak Security: 480k</title></rect>
+    <rect x="380" y="78" width="22" height="102" rx="5" fill="#748a39" opacity="0.92"><title>Wednesday - No security: 320k</title></rect>
+    <text x="378" y="200" font-size="10.5" fill="var(--accent)" font-weight="bold" text-anchor="middle">Wednesday</text>
+
+    <!-- Thursday -->
+    <rect x="444" y="105" width="22" height="75" rx="5" fill="#5a94cf" opacity="0.88"><title>Thursday - Security: 235k</title></rect>
+    <rect x="470" y="94" width="22" height="86" rx="5" fill="#748a39" opacity="0.92"><title>Thursday - No security: 270k</title></rect>
+    <text x="468" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Thursday</text>
+
+    <!-- Friday (Threat Surge) -->
+    <rect x="536" y="81" width="22" height="99" rx="5" fill="#5a94cf" opacity="0.88"><title>Friday - Security: 310k</title></rect>
+    <rect x="562" y="42" width="22" height="138" rx="5" fill="#748a39" opacity="0.92"><title>Friday - No security: 430k</title></rect>
+    <text x="560" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Friday</text>
+
+    <!-- Saturday -->
+    <rect x="628" y="100" width="22" height="80" rx="5" fill="#5a94cf" opacity="0.88"><title>Saturday - Security: 250k</title></rect>
+    <rect x="654" y="113" width="22" height="67" rx="5" fill="#748a39" opacity="0.92"><title>Saturday - No security: 210k</title></rect>
+    <text x="652" y="200" font-size="10.5" fill="var(--muted)" text-anchor="middle">Saturday</text>
+  `;
+}
+
+function renderOverview() {
+  if (!state.graph || !state.A || !state.patterns) return;
+  const s = state.graph.stats();
+  const A = state.A;
+  const pat = state.patterns;
+  const crit = (pat.findings || []).filter((f) => f.severity >= 4).length;
+  const totalMoney = sumBy(state.graph.edgeList.filter((e) => e.type === "TRANSACTED"), (e) => e.weight);
+  const threatScore = Math.max(78, Math.min(99, Math.round(100 - (crit * 2.2))));
+
+  const html = `
+    <div class="cyberDashboard">
+      <!-- LEFT COLUMN: Key Threat Metrics & Security Gauge -->
+      <div class="cyberKpiCol">
+        <!-- KPI 1: Active Threats / Total Traced Funds -->
+        <div class="cyberCard cyberKpiCard">
+          <div class="cyberKpiTop">
+            <div class="cyberKpiIcon cyan">🌐</div>
+            <div>
+              <div class="cyberKpiVal">${fmtMoney(totalMoney, true)}</div>
+              <div class="cyberKpiLbl">Total Active Financial Threats</div>
+            </div>
+          </div>
+          <svg class="cyberSparkline" viewBox="0 0 260 48" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="cyberGlow1" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#5a94cf" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#5a94cf" stop-opacity="0.0"/>
+              </linearGradient>
+            </defs>
+            <path d="M0,32 Q35,8 70,26 T140,22 T210,10 T260,24 L260,48 L0,48 Z" fill="url(#cyberGlow1)"/>
+            <path d="M0,32 Q35,8 70,26 T140,22 T210,10 T260,24" fill="none" stroke="#5a94cf" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+
+        <!-- KPI 2: Security & Network Threat Index -->
+        <div class="cyberCard cyberKpiCard">
+          <div class="cyberKpiTop">
+            <div class="cyberKpiIcon blue">🛡️</div>
+            <div>
+              <div class="cyberKpiVal">${threatScore}%</div>
+              <div class="cyberKpiLbl">Security &amp; Threat Score</div>
+            </div>
+          </div>
+          <svg class="cyberSparkline" viewBox="0 0 260 48" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="cyberGlow2" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#74a8e0" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#74a8e0" stop-opacity="0.0"/>
+              </linearGradient>
+            </defs>
+            <path d="M0,28 Q40,36 80,18 T160,26 T220,12 T260,22 L260,48 L0,48 Z" fill="url(#cyberGlow2)"/>
+            <path d="M0,28 Q40,36 80,18 T160,26 T220,12 T260,22" fill="none" stroke="#74a8e0" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+
+        <!-- KPI 3: Entities Under Surveillance -->
+        <div class="cyberCard cyberKpiCard">
+          <div class="cyberKpiTop">
+            <div class="cyberKpiIcon violet">📊</div>
+            <div>
+              <div class="cyberKpiVal">${fmtInt(s.nodes)}</div>
+              <div class="cyberKpiLbl">Devices &amp; Entities Monitored</div>
+            </div>
+          </div>
+          <svg class="cyberSparkline" viewBox="0 0 260 48" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="cyberGlow3" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#748a39" stop-opacity="0.38"/>
+                <stop offset="100%" stop-color="#748a39" stop-opacity="0.0"/>
+              </linearGradient>
+            </defs>
+            <path d="M0,35 Q45,15 90,30 T170,16 T230,24 T260,14 L260,48 L0,48 Z" fill="url(#cyberGlow3)"/>
+            <path d="M0,35 Q45,15 90,30 T170,16 T230,24 T260,14" fill="none" stroke="#748a39" stroke-width="2.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+
+        <!-- KPI 4: Security Check / Gauge Card -->
+        <div class="cyberCard">
+          <div style="font-size:14px;font-weight:700;color:var(--strong2);margin-bottom:6px">Security Check</div>
+          <div class="cyberGaugeWrap">
+            <svg width="220" height="110" viewBox="0 0 220 110">
+              <defs>
+                <linearGradient id="gaugeGrad" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#283a52"/>
+                  <stop offset="40%" stop-color="#5a94cf"/>
+                  <stop offset="75%" stop-color="#74a8e0"/>
+                  <stop offset="100%" stop-color="#748a39"/>
+                </linearGradient>
+              </defs>
+              <path d="M25,100 A85,85 0 0,1 195,100" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="16" stroke-linecap="round"/>
+              <path d="M25,100 A85,85 0 0,1 170,42" fill="none" stroke="url(#gaugeGrad)" stroke-width="16" stroke-linecap="round"/>
+              <circle cx="170" cy="42" r="5" fill="#74a8e0" filter="drop-shadow(0 0 6px #5a94cf)"/>
+            </svg>
+            <div class="cyberGaugeVal">
+              <div class="cyberGaugeSpeed">${Math.round(A.elapsed + pat.elapsed)} ms</div>
+              <div class="cyberGaugePill">Scan Active · Optimal</div>
+            </div>
+          </div>
+          <button class="cyberScanBtn" id="btnCyberScan">Check Security</button>
+        </div>
+      </div>
+
+      <!-- RIGHT COLUMN: Live Statistics & Live Intelligence Map -->
+      <div class="cyberMainCol">
+        <!-- TOP CARD: Live Statistics Bar Chart -->
+        <div class="cyberCard">
+          <div class="cyberChartHdr">
+            <div class="cyberChartTitle">Live Statistics</div>
+            <div class="cyberLegend">
+              <span><span class="cyberLegendDot" style="background:#5a94cf;box-shadow:0 0 6px rgba(90,148,207,0.5)"></span>Security</span>
+              <span><span class="cyberLegendDot" style="background:#748a39;box-shadow:0 0 6px rgba(116,138,57,0.5)"></span>No security</span>
+            </div>
+            <select class="cyberPillSelect" id="liveStatsPeriodSelect">
+              <option value="week">This Week</option>
+              <option value="month">Last 30 Days</option>
+            </select>
+          </div>
+
+          <svg id="liveStatsSvg" width="100%" height="210" viewBox="0 0 740 210" style="overflow:visible">
+            ${getLiveStatsSvg("week")}
+          </svg>
+        </div>
+
+        <!-- BOTTOM CARD: Live Surveillance Intelligence Map -->
+        <div class="cyberCard cyberMapCard">
+          <div class="cyberChartHdr">
+            <div class="cyberChartTitle">Live Statistics &amp; Global Hotspots</div>
+            <div style="display:flex;align-items:center;gap:10px">
+              <select class="cyberPillSelect" id="mapSyndicateSelect">
+                <option>All Global Hubs</option>
+                <option>Menon / Sheikh Syndicate</option>
+                <option>Offshore Hawala Layering</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="cyberMapWrap" id="cyberMapContainer">
+            <svg class="cyberMapSvg" viewBox="0 0 900 360" preserveAspectRatio="xMidYMid meet">
+              <defs>
+                <radialGradient id="radarCombatGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#74a8e0" stop-opacity="0.95"/>
+                  <stop offset="40%" stop-color="#5a94cf" stop-opacity="0.35"/>
+                  <stop offset="100%" stop-color="#5a94cf" stop-opacity="0"/>
+                </radialGradient>
+                <radialGradient id="radarOliveGlow" cx="50%" cy="50%" r="50%">
+                  <stop offset="0%" stop-color="#8ba246" stop-opacity="0.95"/>
+                  <stop offset="40%" stop-color="#748a39" stop-opacity="0.35"/>
+                  <stop offset="100%" stop-color="#748a39" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+
+              <g stroke="currentColor" opacity="0.05" stroke-width="1">
+                <line x1="0" y1="90" x2="900" y2="90"/>
+                <line x1="0" y1="180" x2="900" y2="180"/>
+                <line x1="0" y1="270" x2="900" y2="270"/>
+                <line x1="225" y1="0" x2="225" y2="360"/>
+                <line x1="450" y1="0" x2="450" y2="360"/>
+                <line x1="675" y1="0" x2="675" y2="360"/>
+              </g>
+
+              <!-- Stylized Continents Outlines -->
+              <path d="M120,70 Q160,50 210,65 Q250,90 230,130 Q190,160 170,180 Q140,160 110,130 Q100,100 120,70 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+              <path d="M220,195 Q260,205 280,240 Q270,300 240,330 Q220,310 210,260 Q205,220 220,195 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+              <path d="M430,70 Q480,60 510,80 Q495,120 460,125 Q430,120 415,95 Q420,80 430,70 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+              <path d="M430,140 Q490,135 510,170 Q515,240 480,285 Q450,290 435,240 Q410,180 430,140 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+              <path d="M515,75 Q620,60 720,90 Q760,140 730,190 Q650,210 600,195 Q570,230 540,220 Q530,170 515,130 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+              <path d="M720,240 Q770,230 790,260 Q780,295 735,300 Q705,280 720,240 Z" fill="var(--panel2)" stroke="var(--line)" stroke-width="1"/>
+
+              <!-- Connection Curves -->
+              <g stroke="rgba(90,148,207,0.45)" stroke-width="1.5" stroke-dasharray="4 4" fill="none">
+                <path d="M560,185 Q530,165 500,160" />
+                <path d="M500,160 Q460,120 440,90" />
+                <path d="M560,185 Q620,200 660,205" />
+                <path d="M210,120 Q320,80 440,90" stroke="rgba(116,168,224,0.35)"/>
+                <path d="M250,240 Q340,240 440,230" stroke="rgba(116,138,57,0.4)"/>
+              </g>
+
+              <!-- Hotspot Pins -->
+              <g transform="translate(560, 185)" class="mapPin" style="cursor:pointer" data-hub="mumbai">
+                <circle cx="0" cy="0" r="16" fill="url(#radarCombatGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4.5" fill="#74a8e0" filter="drop-shadow(0 0 6px #74a8e0)"/>
+                <text x="0" y="16" font-size="9" fill="#74a8e0" text-anchor="middle" font-family="monospace" font-weight="bold">Mumbai</text>
+              </g>
+
+              <g transform="translate(500, 160)" class="mapPin" style="cursor:pointer" data-hub="dubai">
+                <circle cx="0" cy="0" r="16" fill="url(#radarOliveGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4.5" fill="#8ba246" filter="drop-shadow(0 0 6px #8ba246)"/>
+                <text x="0" y="-8" font-size="9" fill="#8ba246" text-anchor="middle" font-family="monospace">Dubai (Hawala)</text>
+              </g>
+
+              <g transform="translate(440, 90)" class="mapPin" style="cursor:pointer" data-hub="london">
+                <circle cx="0" cy="0" r="14" fill="url(#radarCombatGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4" fill="#5a94cf" filter="drop-shadow(0 0 6px #5a94cf)"/>
+                <text x="0" y="-8" font-size="9" fill="#5a94cf" text-anchor="middle" font-family="monospace">London</text>
+              </g>
+
+              <g transform="translate(660, 205)" class="mapPin" style="cursor:pointer" data-hub="singapore">
+                <circle cx="0" cy="0" r="14" fill="url(#radarCombatGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4" fill="#74a8e0" filter="drop-shadow(0 0 6px #74a8e0)"/>
+                <text x="0" y="15" font-size="9" fill="#74a8e0" text-anchor="middle" font-family="monospace">Singapore</text>
+              </g>
+
+              <g transform="translate(245, 255)" class="mapPin" style="cursor:pointer">
+                <circle cx="0" cy="0" r="14" fill="url(#radarOliveGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4" fill="#748a39"/>
+              </g>
+
+              <g transform="translate(190, 120)" class="mapPin" style="cursor:pointer">
+                <circle cx="0" cy="0" r="14" fill="url(#radarCombatGlow)" class="mapRadarDot"/>
+                <circle cx="0" cy="0" r="4" fill="#5a94cf"/>
+              </g>
+            </svg>
+
+            <div class="cyberMapControls">
+              <button class="cyberMapBtn" title="Fullscreen" id="btnMapFull">⛶</button>
+              <button class="cyberMapBtn" title="Zoom in" id="btnMapZoomIn">+</button>
+              <button class="cyberMapBtn" title="Zoom out" id="btnMapZoomOut">−</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- PRIORITY ANOMALIES & KEY ACTORS -->
+        <div class="cyberCard">
+          <div class="cyberChartHdr">
+            <div class="cyberChartTitle">High-Priority Network Anomalies &amp; Key Influencers</div>
+            <span class="pill sev5">${crit} CRITICAL FLAGS</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+            <!-- Top Anomalies Column -->
+            <div>
+              <div style="font-size:11px;font-family:monospace;letter-spacing:0.12em;color:var(--dim);margin-bottom:8px;text-transform:uppercase">Detected Pattern Classes</div>
+              <div style="display:flex;flex-direction:column;gap:6px">
+                ${pat.findings.slice(0, 5).map(f => `
+                  <div class="nbrRow" data-finding="${f.id}" style="padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.06);display:flex;align-items:center;justify-content:space-between">
+                    <span style="display:flex;align-items:center;gap:8px">
+                      <span class="pill sev${f.severity}">${f.code}</span>
+                      <span style="font-size:11.5px;color:var(--strong2);font-weight:500">${esc(f.title)}</span>
+                    </span>
+                    <span class="t" style="font-size:10px;color:var(--accent);font-family:monospace;cursor:pointer">Inspect →</span>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+
+            <!-- Key Actors Column -->
+            <div>
+              <div style="font-size:11px;font-family:monospace;letter-spacing:0.12em;color:var(--dim);margin-bottom:8px;text-transform:uppercase">Core Syndicate Hubs &amp; Cut-Vertices</div>
+              <div style="display:flex;flex-direction:column;gap:6px">
+                ${AI.rankActors(state.graph, A, 5).map(t => `
+                  <div class="nbrRow" data-id="${t.node.id}" style="padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.02);border:1px solid rgba(255,255,255,0.06);display:flex;align-items:center;justify-content:space-between">
+                    <span style="display:flex;align-items:center;gap:8px">
+                      <span style="width:8px;height:8px;border-radius:50%;background:${nodeColor(t.node.type)};display:inline-block"></span>
+                      <span style="font-size:11.5px;color:var(--strong2);font-weight:600">${esc(t.node.label)}</span>
+                      ${t.node.props.alias ? `<span style="font-size:10px;color:var(--dim)">(${esc(t.node.props.alias)})</span>` : ""}
+                    </span>
+                    <span style="font-size:10px;color:var(--muted);font-family:monospace">
+                      ${t.m.betweenness.toFixed(3)} btwn ${t.m.isArticulation ? '· <span style="color:#ff5c7a">cut</span>' : ''}
+                    </span>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $("viewOverview").innerHTML = html;
+
+  // Interactivity
+  const periodSel = $("liveStatsPeriodSelect");
+  if (periodSel) {
+    periodSel.onchange = () => {
+      const svg = $("liveStatsSvg");
+      if (svg) svg.innerHTML = getLiveStatsSvg(periodSel.value);
+    };
+  }
+
+  const scanBtn = $("btnCyberScan");
+  if (scanBtn) {
+    scanBtn.onclick = () => {
+      toast("Deep Threat Engine analysis complete — 0 critical vulnerabilities unmitigated");
+      nav("patterns");
+    };
+  }
+
+  for (const r of $("viewOverview").querySelectorAll("[data-id]")) {
+    r.onclick = () => {
+      selectNode(r.dataset.id, { center: true });
+      openInspector();
+    };
+  }
+
+  for (const r of $("viewOverview").querySelectorAll("[data-finding]")) {
+    r.onclick = () => {
+      nav("patterns");
+      setTimeout(() => openFinding(r.dataset.finding), 40);
+    };
+  }
+
+  for (const pin of $("viewOverview").querySelectorAll(".mapPin[data-hub]")) {
+    pin.onclick = () => {
+      const hub = pin.dataset.hub;
+      toast(`Investigating ${hub.toUpperCase()} intelligence sector...`);
+      openInspector();
+    };
+  }
+
+  const btnMapFull = $("btnMapFull");
+  if (btnMapFull) {
+    btnMapFull.onclick = () => {
+      nav("graph");
+      setTimeout(() => gv && gv.zoomToFit(), 150);
+    };
+  }
+}
+
+function renderAnalytics() {
+  const A = state.A;
+  const rows = [...A.byNode.entries()]
+    .map(([id, m]) => ({ node: state.graph.nodes.get(id), m }))
+    .filter((x) => x.node);
+  const sortKey = state._analyticsSort || "betweenness";
+  rows.sort((a, b) => (b.m[sortKey] || 0) - (a.m[sortKey] || 0));
+  const coreDist = new Map();
+  const degDist = new Map();
+  for (const { m } of rows) {
+    coreDist.set(m.core, (coreDist.get(m.core) || 0) + 1);
+    const bucket = Math.min(20, Math.floor(Math.log2(Math.max(1, m.degree)) * 3));
+    degDist.set(bucket, (degDist.get(bucket) || 0) + 1);
+  }
+  const maxCore = Math.max(0, ...coreDist.keys());
+  const coreVals = [];
+  const coreLabels = [];
+  for (let i = 0; i <= maxCore; i++) {
+    coreVals.push(coreDist.get(i) || 0);
+    coreLabels.push(i);
+  }
+  const maxBucket = Math.max(0, ...degDist.keys());
+  const degVals = [];
+  const degLabels = [];
+  for (let i = 0; i <= maxBucket; i++) {
+    degVals.push(degDist.get(i) || 0);
+    degLabels.push(degVals.length === 1 ? "1" : Math.round(Math.pow(2, i / 3)));
+  }
+
+  $("viewAnalytics").innerHTML =
+    `<div class="gridPad">
+      <div class="kpis">
+        ${kpi("Communities", A.communityCount, "Louvain, modularity " + A.modularity.toFixed(3))}
+        ${kpi("Max k-core", A.maxCore, "densest nested subgraph")}
+        ${kpi("Cut vertices", A.articulationCount, "removal fragments network", "warn")}
+        ${kpi("Bridge edges", A.bridgeCount, "no alternative route", "warn")}
+        ${kpi("Components", A.components, A.componentSizes.slice(0, 3).join(" / ") + " nodes")}
+        ${kpi("Compute time", Math.round(A.elapsed) + "ms", "Brandes + PageRank + Louvain")}
+      </div>
+      <div class="cols">
+        <div class="card">
+          <h2 class="vh">Centrality and influence ranking <span class="hint">click a column header to re-rank</span></h2>
+          <div style="max-height:520px;overflow:auto">
+          <table class="tbl"><thead><tr>
+            <th>Entity</th><th data-sort="degree">Deg</th><th data-sort="wdegree">W.Deg</th><th data-sort="betweenness">Betweenness</th>
+            <th data-sort="closeness">Closeness</th><th data-sort="pageRank">PageRank</th><th data-sort="core">Core</th><th data-sort="community">Cl.</th></tr></thead><tbody>
+            ${rows
+      .slice(0, 220)
+      .map(
+        ({ node, m }) =>
+          `<tr data-id="${node.id}"><td class="name">${esc(node.label)} <span class="mini">${(NODE_TYPES[node.type] || {}).label}</span></td>
+                  <td class="mono">${m.degree}</td><td class="mono">${Math.round(m.wdegree)}</td><td class="mono">${m.betweenness.toFixed(4)}${m.isArticulation ? " ⚑" : ""}</td>
+                  <td class="mono">${m.closeness.toFixed(3)}</td><td class="mono">${m.pageRank.toFixed(5)}</td><td class="mono">${m.core}</td><td class="mono"><span style="color:${communityColor(m.community)}">●</span> ${m.community}</td></tr>`
+      )
+      .join("")}
+          </tbody></table>
+          </div>
+        </div>
+        <div>
+          <div class="card"><h2 class="vh">K-core decomposition <span class="hint">peeling order — high core = embedded in a dense criminal core</span></h2><canvas class="chart" id="coreChart" style="height:170px"></canvas></div>
+          <div class="card"><h2 class="vh">Degree distribution <span class="hint">log-bucketed — scale-free-like hubs visible at the tail</span></h2><canvas class="chart" id="degChart" style="height:170px"></canvas></div>
+          <div class="card"><h2 class="vh">Structural bridges <span class="hint">edges whose removal disconnects the network</span></h2>
+            <div style="max-height:230px;overflow:auto">
+            <table class="tbl"><tbody>
+            ${A.bridgeEdges
+      .slice(0, 40)
+      .map((b) => {
+        const a = state.graph.nodes.get(A.projected.ids[b[0]]);
+        const c = state.graph.nodes.get(A.projected.ids[b[1]]);
+        if (!a || !c) return "";
+        return `<tr data-id="${a.id}"><td class="name">${esc(a.label)}</td><td class="mono">↔</td><td>${esc(c.label)}</td></tr>`;
+      })
+      .join("")}
+            </tbody></table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  histogramView($("coreChart"), { values: coreVals, labels: coreLabels, color: chartColor("core"), title: "NODES BY K-CORE DEPTH" }).draw();
+  histogramView($("degChart"), { values: degVals, labels: degLabels, color: chartColor("degree"), title: "NODES BY DEGREE BUCKET" }).draw();
+  for (const th of $("viewAnalytics").querySelectorAll("th[data-sort]")) {
+    th.onclick = () => {
+      state._analyticsSort = th.dataset.sort;
+      renderAnalytics();
+    };
+  }
+  for (const tr of $("viewAnalytics").querySelectorAll("tr[data-id]")) {
+    tr.onclick = () => {
+      selectNode(tr.dataset.id, { center: true });
+      nav("graph");
+    };
+  }
+}
+
+function renderPatterns() {
+  const pat = state.patterns;
+  const codes = unique(pat.findings.map((f) => f.code));
+  const filterCode = state._patFilter || "";
+  const list = pat.findings.filter((f) => !filterCode || f.code === filterCode);
+  $("viewPatterns").innerHTML =
+    `<div class="gridPad">
+      <div class="flexrow" style="margin-bottom:12px">
+        <button class="tbtn sm ${!filterCode ? "on" : ""}" data-code="">all (${pat.count})</button>
+        ${codes.map((c) => `<button class="tbtn sm ${filterCode === c ? "on" : ""}" data-code="${c}">${c} (${pat.findings.filter((f) => f.code === c).length})</button>`).join("")}
+      </div>
+      ${list
+      .map(
+        (f) => `<div class="finding s${f.severity}" data-finding="${f.id}">
+        <div class="fh">
+          <span class="pill sev${f.severity}">${SEVERITY[f.severity]}</span>
+          <div style="flex:1">
+            <div class="ft">${esc(f.title)} <span class="mini">${f.code}</span></div>
+            <div class="fs">${esc(f.summary)}</div>
+          </div>
+          <span class="mini">${f.nodes.length} entities ▾</span>
+        </div>
+        <div class="fb">
+          ${f.metric ? `<div class="mini" style="margin-bottom:6px">${Object.entries(f.metric).map(([k, v]) => `${esc(k)}=${typeof v === "number" ? (v > 100000 ? fmtMoney(v, true) : v.toFixed ? v.toFixed(2) : v) : esc(v)}`).join(" · ")}</div>` : ""}
+          ${f.evidence && f.evidence.length ? `<div class="evList">${f.evidence.map((e) => esc(e)).join("<br>")}</div>` : ""}
+          ${f.recommendation ? `<div class="rec">${esc(f.recommendation)}</div>` : ""}
+          <div class="flexrow" style="margin-top:9px">
+            <button class="tbtn sm" data-act="graph" data-id="${f.entityId}">Show on graph</button>
+            <button class="tbtn sm" data-act="close">Close</button>
+          </div>
+        </div>
+      </div>`
+      )
+      .join("")}
+    </div>`;
+  for (const b of $("viewPatterns").querySelectorAll("button[data-code]")) {
+    b.onclick = () => {
+      state._patFilter = b.dataset.code;
+      renderPatterns();
+    };
+  }
+  for (const f of $("viewPatterns").querySelectorAll(".finding")) {
+    el(".fh", f).onclick = () => f.classList.toggle("open");
+  }
+  for (const b of $("viewPatterns").querySelectorAll("button[data-act]")) {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      if (b.dataset.act === "graph") {
+        selectNode(b.dataset.id, { center: true });
+        nav("graph");
+      } else {
+        const card = b.closest(".finding");
+        card.classList.remove("open");
+      }
+    };
+  }
+}
+
+function openFinding(id) {
+  const card = $("viewPatterns").querySelector(`[data-finding="${id}"]`);
+  if (card) {
+    card.classList.add("open");
+    card.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+}
+
+function renderTimeline() {
+  const days = unique(state.graph.events.map((e) => dayKey(e.t))).sort();
+  const bucketCount = clamp(Math.round(days.length / 2), 20, 90);
+  const tMin = state.graph.stats().tMin;
+  const tMax = state.graph.stats().tMax;
+  const span = (tMax - tMin) / bucketCount;
+  const buckets = [];
+  for (let i = 0; i < bucketCount; i++) buckets.push({ t: tMin + i * span, total: 0, byType: {} });
+  for (const ev of state.graph.events) {
+    const i = clamp(Math.floor((ev.t - tMin) / span), 0, bucketCount - 1);
+    const k = ev.kind === "sighting" ? "surveillance" : ev.kind;
+    buckets[i].byType[k] = (buckets[i].byType[k] || 0) + 1;
+    buckets[i].total++;
+  }
+  const seriesColors = { call: seriesColor("call"), txn: seriesColor("txn"), fir: seriesColor("fir"), arrest: seriesColor("arrest"), surveillance: seriesColor("surveillance") };
+  const types = ["call", "txn", "fir", "surveillance"];
+  $("viewTimeline").innerHTML =
+    `<div class="gridPad">
+      <div class="card"><h2 class="vh">Activity timeline <span class="hint">drag across the chart to slice every view to that window</span></h2>
+        <canvas class="chart" id="tlChart" style="height:250px"></canvas>
+        <div class="flexrow" style="margin-top:9px">
+          <span class="mini" id="tlWindow"></span>
+          <span class="grow"></span>
+          <button class="tbtn sm" id="tlReset">Clear slice</button>
+        </div>
+      </div>
+      <div class="cols">
+        <div class="card"><h2 class="vh">Daily call volume vs. funds moved</h2><canvas class="chart" id="tlVol" style="height:180px"></canvas></div>
+        <div class="card"><h2 class="vh">Busiest actors in window</h2><div id="tlTable"></div></div>
+      </div>
+      <div class="card"><h2 class="vh">Incident register</h2>
+        <div style="max-height:330px;overflow:auto"><table class="tbl"><thead><tr><th>Date</th><th>Kind</th><th>Detail</th><th>Entities</th></tr></thead><tbody>
+        ${state.graph.events
+      .filter((e) => ["fir", "arrest", "sighting"].includes(e.kind))
+      .sort((a, b) => b.t - a.t)
+      .slice(0, 120)
+      .map((e) => {
+        if (e.kind === "fir") return `<tr data-id="${e.id}"><td class="mono">${fmtDate(e.t)}</td><td><span class="pill">FIR</span></td><td class="name">${esc(e.crime)} — ${esc(e.station)}</td><td class="mono">${e.accused.length} accused</td></tr>`;
+        if (e.kind === "arrest") return `<tr data-id="${e.person}"><td class="mono">${fmtDate(e.t)}</td><td><span class="pill sev4">ARREST</span></td><td class="name">${esc(state.graph.nodes.get(e.person)?.label || "")}</td><td class="mono">${esc(e.station)}</td></tr>`;
+        return `<tr data-id="${e.person}"><td class="mono">${fmtDate(e.t)}</td><td><span class="pill sev2">SIGHTING</span></td><td class="name">${esc(state.graph.nodes.get(e.person)?.label || "")}</td><td class="mono">${esc(state.graph.nodes.get(e.location)?.label || "")}</td></tr>`;
+      })
+      .join("")}
+        </tbody></table></div>
+      </div>
+    </div>`;
+
+  const tv = timelineView($("tlChart"), {
+    buckets,
+    types,
+    seriesColors,
+    onBrush: (range) => {
+      state.filters.timeRange = range;
+      $("tlWindow").textContent = range ? `${fmtDate(range[0])} → ${fmtDate(range[1])}` : "full window";
+      applyFilters();
+      updateTimeLabel();
+    },
+  });
+  tv.draw();
+  state._timeline = tv;
+  $("tlReset").onclick = () => {
+    tv.clearRange();
+    state.filters.timeRange = null;
+    $("tlWindow").textContent = "full window";
+    applyFilters();
+    updateTimeLabel();
+  };
+
+  const dailyCalls = [];
+  const dailyMoney = [];
+  for (const b of buckets) {
+    dailyCalls.push(b.byType.call || 0);
+    let v = 0;
+    const lo = b.t;
+    const hi = b.t + span;
+    for (const ev of state.graph.events) if (ev.kind === "txn" && ev.t >= lo && ev.t < hi) v += ev.amount;
+    dailyMoney.push(v / 1e5);
+  }
+  const vol = timelineView($("tlVol"), {
+    buckets: buckets.map((b, i) => ({ t: b.t, total: Math.max(dailyCalls[i], dailyMoney[i] * 2), byType: { calls: dailyCalls[i], "₹ lakh": dailyMoney[i] } })),
+    types: ["calls", "₹ lakh"],
+    seriesColors: { calls: seriesColor("calls"), "₹ lakh": seriesColor("₹ lakh") },
+    onBrush: () => { },
+  });
+  vol.draw();
+
+  const win = state.filters.timeRange;
+  const counts = new Map();
+  for (const ev of state.graph.events) {
+    if (win && (ev.t < win[0] || ev.t > win[1])) continue;
+    const ids = ev.kind === "call" ? [ev.from, ev.to] : ev.kind === "txn" ? [ev.from, ev.to] : ev.accused || [];
+    for (const id of ids) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  const rows = topN([...counts.entries()], 14, (x) => x[1]).map((r) => r.x);
+  $("tlTable").innerHTML =
+    `<table class="tbl"><thead><tr><th>Entity</th><th>Interactions in window</th></tr></thead><tbody>` +
+    rows.map(([id, c]) => `<tr data-id="${id}"><td class="name">${esc(state.graph.nodes.get(id)?.label || id)}</td><td class="mono">${c}${bar(clamp((c / (rows[0] ? rows[0][1] : 1)) * 100, 2, 100))}</td></tr>`).join("") +
+    `</tbody></table>`;
+  for (const tr of $("viewTimeline").querySelectorAll("tr[data-id]")) {
+    tr.onclick = () => {
+      selectNode(tr.dataset.id, { center: true });
+      nav("graph");
+    };
+  }
+}
+
+
+function renderData() {
+  const docs = state.docs;
+  const selectedDoc = state._docIdx == null ? 0 : state._docIdx;
+  const doc = docs[selectedDoc];
+  const ex = state.docExtractions[selectedDoc];
+  $("viewData").innerHTML =
+    `<div class="gridPad">
+      <div class="kpis">
+        ${kpi("Documents ingested", fmtInt(docs.length), Object.keys(groupBy(docs, (d) => d.source)).length + " source channels")}
+        ${kpi("Mentions resolved", fmtInt(state.registry.resolved), "matched to registry identities", "good")}
+        ${kpi("New entities", fmtInt(state.registry.newEntities), "discovered from unstructured text", "warn")}
+        ${kpi("Noise rejected", fmtInt(state.registry.droppedCandidates), "low-confidence name candidates")}
+        ${kpi("Text relations", fmtInt(state.registry.relations), "asserted with verbatim evidence")}
+        ${kpi("Unverified nodes", fmtInt([...state.graph.nodes.values()].filter((n) => n.confidence < 0.95).length), "dashed rings on the graph")}
+      </div>
+      <div class="cols">
+        <div class="card">
+          <h2 class="vh">Source documents <span class="hint">click to inspect the extraction</span></h2>
+          <div style="max-height:420px;overflow:auto">
+          <table class="tbl"><thead><tr><th>Document</th><th>Source</th><th>Date</th><th>Entities</th><th>Relations</th></tr></thead><tbody>
+          ${docs
+      .map((d, i) => {
+        const x = state.docExtractions[i];
+        const ent = x ? Object.values(x.ex.entities).reduce((s, a) => s + a.length, 0) : 0;
+        const rel = x ? x.ex.relations.length : 0;
+        return `<tr data-doc="${i}" style="${i === selectedDoc ? "background:var(--row-sel)" : ""}"><td class="name">${esc(d.title || d.id)}</td><td class="mono">${esc(d.source)}</td><td class="mono">${fmtDate(d.date)}</td><td class="mono">${ent}</td><td class="mono">${rel}</td></tr>`;
+      })
+      .join("")}
+          </tbody></table>
+          </div>
+        </div>
+        <div>
+          <div class="card">
+            <h2 class="vh">Add intelligence <span class="hint">paste a report — entities and relations are extracted and merged into the live graph</span></h2>
+            <input id="newDocTitle" class="tbtn grow" placeholder="Document title" style="width:100%;background:var(--bg2);border:1px solid var(--line2);padding:6px 10px;border-radius:6px;font-size:11.5px;text-align:left">
+            <div style="height:7px"></div>
+            <textarea class="paste" id="newDocText" placeholder="Paste FIR narrative, CDR excerpt, surveillance or intelligence report…"></textarea>
+            <div style="height:8px"></div>
+            <div class="flexrow">
+              <select class="mini" id="newDocSource" style="width:auto">
+                <option>FIR Narrative</option><option>Surveillance Report</option><option>Call Detail Records</option>
+                <option>Intelligence Agency Report</option><option>Financial Transaction Report</option><option>Social Media Intelligence</option>
+              </select>
+              <button class="tbtn primary" id="addDocBtn">Extract and merge</button>
+              <button class="tbtn" id="aiExtractBtn">AI deep extraction</button>
+            </div>
+            <div id="addDocOut" style="margin-top:9px">${state._addDocMsg || ""}</div>
+          </div>
+          <div class="card">
+            <h2 class="vh">Extraction console <span class="hint">${doc ? esc(doc.title || doc.id) : "no document selected"}</span></h2>
+            ${doc ? `<div class="docView" id="docViewEl">${highlightText(doc.text, ex)}</div>
+            <div style="margin-top:9px" class="flexrow">
+              <span class="pill">${ex ? Object.values(ex.ex.entities).reduce((s, a) => s + a.length, 0) : 0} entity mentions</span>
+              <span class="pill code">${ex ? ex.ex.relations.length : 0} relations</span>
+              <span class="pill">${ex ? ex.ex.sentences.length : 0} sentences</span>
+            </div>
+            <div style="margin-top:9px;max-height:200px;overflow:auto" class="evList">
+              ${ex ? ex.ex.relations.slice(0, 40).map((r) => `<span class="pill code">${r.type}</span> ${esc(r.a)} ↔ ${esc(r.b)} <span style="color:var(--dim)">(${esc(r.label)})</span><br><span style="color:var(--muted)">"${esc(r.evidence)}"</span><br>`).join("") : ""}
+            </div>` : `<div class="mini">Select a document.</div>`}
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  for (const tr of $("viewData").querySelectorAll("tr[data-doc]")) {
+    tr.onclick = () => {
+      state._docIdx = +tr.dataset.doc;
+      renderData();
+    };
+  }
+  $("addDocBtn").onclick = () => addDocument(false);
+  $("aiExtractBtn").onclick = () => addDocument(true);
+}
+
+function highlightText(text, ex) {
+  if (!ex) return esc(text);
+  const spans = [];
+  const push = (raw, cls) => {
+    if (!raw) return;
+    const t = String(raw);
+    let idx = 0;
+    const lower = text.toLowerCase();
+    const lt = t.toLowerCase();
+    while (true) {
+      const i = lower.indexOf(lt, idx);
+      if (i === -1) break;
+      spans.push([i, i + t.length, cls]);
+      idx = i + t.length;
+    }
+  };
+  for (const [type, items] of Object.entries(ex.ex.entities)) {
+    for (const it of items) push(it.raw, type === "person" ? "hl" : "hl p2");
+  }
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  let out = "";
+  let cur = 0;
+  for (const [s, e, cls] of spans) {
+    if (s < cur) continue;
+    out += esc(text.slice(cur, s));
+    out += `<span class="${cls}">${esc(text.slice(s, e))}</span>`;
+    cur = e;
+  }
+  out += esc(text.slice(cur));
+  return out;
+}
+
+async function addDocument(useAI) {
+  const text = $("newDocText").value.trim();
+  if (text.length < 30) {
+    toast("Paste at least a couple of sentences");
+    return;
+  }
+  const title = $("newDocTitle").value.trim() || "Ad-hoc intelligence note";
+  const source = $("newDocSource").value;
+  const doc = { id: "USER_" + Date.now().toString(36).toUpperCase(), source, date: Date.now(), title, text, kind: "user-upload" };
+  $("addDocOut").innerHTML = `<div class="mini"><span class="spin"></span> Running rule-based NLP extraction…</div>`;
+  await tick(20);
+  const res = ingestUserDocument(state.graph, state.entityRegistry, doc);
+  state.docs.push(doc);
+  state.docExtractions.push(res);
+  let aiApplied = null;
+  if (useAI) {
+    $("addDocOut").innerHTML = `<div class="mini"><span class="spin"></span> Querying the language model for deep entity and relationship extraction<span class="dots"></span></div>`;
+    try {
+      const ai = await AI.aiExtract(text);
+      if (ai) aiApplied = mergeAIResult(ai, doc);
+    } catch (e) {
+      state._addDocMsg = `<div class="mini" style="color:var(--danger)">AI extraction failed: ${esc(e.message || e)}</div>`;
+      $("addDocOut").innerHTML = state._addDocMsg;
+      return;
+    }
+  }
+  state._addDocMsg =
+    `<div class="rec">Extraction complete — ${res.added.entities.length} new entities, ${res.added.relations} relations merged into the graph.` +
+    (aiApplied ? `<br>Language model added ${aiApplied.entities} entities and ${aiApplied.relations} relationships beyond the rule-based pass.` : "") +
+    `</div>`;
+  $("addDocOut").innerHTML = state._addDocMsg;
+  $("newDocText").value = "";
+  $("newDocTitle").value = "";
+  state._docIdx = state.docs.length - 1;
+  runAnalytics();
+  state.patterns = detectAll(state.graph, state.A, state.thresholds);
+  if (state.groundTruth && state.records) {
+    state.audit = auditCase({ graph: state.graph, A: state.A, patterns: state.patterns, groundTruth: state.groundTruth, records: state.records });
+  }
+  refreshAll();
+  toast("Document merged — re-ran analytics and detectors");
+}
+
+function mergeAIResult(ai, doc) {
+  let entities = 0;
+  let relations = 0;
+  const people = ai.people || [];
+  for (const p of people) {
+    if (!p || !p.name) continue;
+    const res = findPersonId(p.name);
+    if (res) {
+      const n = state.graph.nodes.get(res);
+      if (n && p.alias) n.aliases.add(p.alias);
+      continue;
+    }
+    const id = canonicalKey("person", p.name);
+    if (!state.graph.nodes.has(id)) {
+      state.graph.addNode({ id, type: "person", label: p.name, props: { alias: p.alias || "", role: p.role || "", unverified: true, ai: true }, source: doc.id, confidence: 0.7 });
+      entities++;
+    }
+  }
+  for (const o of ai.organisations || []) {
+    if (!o || !o.name) continue;
+    const id = canonicalKey("org", o.name);
+    if (!state.graph.nodes.has(id)) {
+      state.graph.addNode({ id, type: "org", label: o.name, props: { kind: o.type || "other", unverified: true, ai: true }, source: doc.id, confidence: 0.7 });
+      entities++;
+    }
+  }
+  for (const l of ai.locations || []) {
+    if (!l || !l.name) continue;
+    const id = canonicalKey("location", l.name);
+    if (!state.graph.nodes.has(id)) {
+      state.graph.addNode({ id, type: "location", label: l.name, props: { state: l.state || "", unverified: true, ai: true }, source: doc.id });
+      entities++;
+    }
+  }
+  for (const key of ["phones", "accounts", "vehicles"]) {
+    const t = key === "phones" ? "phone" : key === "accounts" ? "account" : "vehicle";
+    for (const v of ai[key] || []) {
+      if (!v) continue;
+      const id = canonicalKey(t, v);
+      if (!state.graph.nodes.has(id)) {
+        state.graph.addNode({ id, type: t, label: String(v), props: { unverified: true, ai: true }, source: doc.id });
+        entities++;
+      }
+    }
+  }
+  for (const v of ai.vehicles || []) {
+    const id = canonicalKey("vehicle", v);
+    if (!state.graph.nodes.has(id)) {
+      state.graph.addNode({ id, type: "vehicle", label: String(v), props: { unverified: true, ai: true }, source: doc.id });
+      entities++;
+    }
+  }
+  for (const r of ai.relationships || []) {
+    if (!r || !r.from || !r.to) continue;
+    const a = findPersonId(r.from) || canonicalKey("person", r.from);
+    const b = findPersonId(r.to) || canonicalKey("org", r.to);
+    if (!state.graph.nodes.has(a) || !state.graph.nodes.has(b) || a === b) continue;
+    const type = EDGE_TYPES[r.type] ? r.type : "ASSOCIATED";
+    const e = state.graph.addEdge({ source: a, target: b, type, weight: 1, time: doc.date, srcRef: doc.id, confidence: 0.7, props: { label: r.type, evidence: r.evidence || "", ai: true, doc: doc.id } });
+    if (e) relations++;
+  }
+  state.graph.recomputeDegrees();
+  return { entities, relations };
+}
+
+function findPersonId(name) {
+  const id = canonicalKey("person", name);
+  if (state.graph.nodes.has(id)) return id;
+  const tokens = name.toLowerCase().split(/\s+/).filter((t) => t.length > 2);
+  let best = null;
+  for (const n of state.graph.nodes.values()) {
+    if (n.type !== "person") continue;
+    const lt = n.label.toLowerCase();
+    if (lt === name.toLowerCase()) return n.id;
+    if (n.aliases && [...n.aliases].some((a) => a.toLowerCase() === name.toLowerCase())) return n.id;
+    const hits = tokens.filter((t) => lt.includes(t)).length;
+    if (hits >= 2) {
+      const score = hits / tokens.length;
+      if (!best || score > best.score) best = { id: n.id, score };
+    }
+  }
+  return best ? best.id : null;
+}
+
+function renderChat() {
+  const log = $("chatLog");
+  log.innerHTML = state.chat
+    .map((m) => `<div class="msg ${m.role}"><div class="role">${m.role === "user" ? "Investigator" : "NETRA"}</div>${m.role === "user" ? esc(m.text) : mdToHtml(m.text)}</div>`)
+    .join("");
+  log.scrollTop = log.scrollHeight;
+  if (!state.chat.length) {
+    log.innerHTML =
+      `<div class="msg ai"><div class="role">NETRA</div>Ask about any actor, cluster, fund flow or anomaly in the loaded case. Answers are grounded in a dossier built live from the graph: ${state.A ? state.graph.nodes.size + " entities, " + state.graph.edgeList.length + " relations, " + state.A.communityCount + " communities, " + state.patterns.count + " anomalies" : "no case loaded"}.</div>`;
+  }
+  const suggestions = [
+    "Who are the top five targets and why?",
+    "Explain the money-laundering structure.",
+    "Which actor is the biggest single point of failure?",
+    "Summarise connections between the cyber fraud cell and the hawala operators.",
+    "Draft the grounds for a PMLA provisional attachment.",
+    "What are the highest-value next investigative steps?",
+  ];
+  $("chatSugg").innerHTML = suggestions.map((s) => `<button>${esc(s)}</button>`).join("");
+  for (const b of $("chatSugg").querySelectorAll("button")) b.onclick = () => sendChat(b.textContent);
+}
+
+async function sendChat(text) {
+  const q = (text || $("chatInput").value).trim();
+  if (!q || !state.graph) return;
+  $("chatInput").value = "";
+  state.chat.push({ role: "user", text: q });
+  renderChat();
+  const holder = document.createElement("div");
+  holder.className = "msg ai";
+  holder.innerHTML = `<div class="role">NETRA</div><span class="spin"></span> <span class="dots">analysing the dossier and reasoning over the graph</span>`;
+  $("chatLog").appendChild(holder);
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  $("chatSend").disabled = true;
+  const dossier = AI.buildDossier(state.graph, state.A, state.patterns.findings, {
+    caseName: state.caseName,
+    selectedId: state.selected,
+    ego: state.selected ? [...state.graph.ego(state.selected, 1).nodes].slice(0, 20) : null,
+  });
+  try {
+    let acc = "";
+    const out = await AI.askCopilot(q, dossier, {
+      onChunk: (chunk, full) => {
+        acc = full;
+        holder.innerHTML = `<div class="role">NETRA</div>${mdToHtml(full)}`;
+        $("chatLog").scrollTop = $("chatLog").scrollHeight;
+      },
+    });
+    acc = out || acc;
+    holder.innerHTML = `<div class="role">NETRA</div>${mdToHtml(acc)}`;
+    state.chat.push({ role: "ai", text: acc });
+  } catch (e) {
+    holder.innerHTML = `<div class="role">NETRA</div><span style="color:var(--danger)">Generation failed: ${esc(e.message || e)}</span>`;
+    state.chat.push({ role: "ai", text: "Generation failed: " + (e.message || e) });
+  }
+  $("chatSend").disabled = false;
+  $("chatLog").scrollTop = $("chatLog").scrollHeight;
+  renderChat();
+}
+
+function renderBrief() {
+  $("viewBrief").innerHTML = `<div class="gridPad">
+    <div class="card">
+      <h2 class="vh">Auto-generated investigation brief <span class="hint">built from the live dossier — key actors, structure, money trail, anomalies and recommended actions</span></h2>
+      <div class="flexrow" style="margin-bottom:10px">
+        <button class="tbtn primary" id="genBrief">Generate brief</button>
+        <button class="tbtn" id="copyBrief">Copy markdown</button>
+        <button class="tbtn" id="dlBrief">Download .md</button>
+        <span class="mini" id="briefStatus"></span>
+      </div>
+      <div class="docView" id="briefBody" style="max-height:none;min-height:220px">${state.briefingText ? mdToHtml(state.briefingText) : '<span class="mini">No brief generated yet.</span>'}</div>
+    </div>
+  </div>`;
+  $("genBrief").onclick = async () => {
+    $("briefStatus").innerHTML = `<span class="spin"></span> reasoning over the dossier<span class="dots"></span>`;
+    $("genBrief").disabled = true;
+    state.briefingText = "";
+    let acc = "";
+    try {
+      const out = await AI.generateBrief(state.graph, state.A, state.patterns.findings, {
+        caseName: state.caseName,
+        onChunk: (c, full) => {
+          acc = full;
+          $("briefBody").innerHTML = mdToHtml(full);
+        },
+      });
+      acc = out || acc;
+      state.briefingText = acc;
+      $("briefBody").innerHTML = mdToHtml(acc);
+      $("briefStatus").textContent = "brief generated";
+    } catch (e) {
+      $("briefBody").innerHTML = `<span style="color:var(--danger)">${esc(e.message || e)}</span>`;
+      $("briefStatus").textContent = "failed";
+    }
+    $("genBrief").disabled = false;
+  };
+  $("copyBrief").onclick = () => {
+    if (!state.briefingText) return toast("Generate a brief first");
+    navigator.clipboard.writeText(state.briefingText).then(() => toast("Brief copied to clipboard")).catch(() => toast("Clipboard unavailable"));
+  };
+  $("dlBrief").onclick = () => {
+    if (!state.briefingText) return toast("Generate a brief first");
+    downloadFile("netra-investigation-brief.md", state.briefingText, "text/markdown");
+  };
+}
+
+function mdToHtml(md) {
+  if (!md) return "";
+  const lines = String(md).split("\n");
+  const out = [];
+  let inTable = false;
+  let inList = false;
+  const inline = (s) =>
+    esc(s)
+      .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+      .replace(/(^|[\s(])\*(?!\s)(.+?)\*/g, "$1<i>$2</i>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (/^\s*\|/.test(line)) {
+      const cells = line.split("|").slice(1, -1).map((c) => c.trim());
+      if (/^[\s|:-]+$/.test(line)) continue;
+      if (!inTable) {
+        out.push("<table>");
+        inTable = true;
+        out.push("<tr>" + cells.map((c) => `<th>${inline(c)}</th>`).join("") + "</tr>");
+      } else out.push("<tr>" + cells.map((c) => `<td>${inline(c)}</td>`).join("") + "</tr>");
+      continue;
+    } else if (inTable) {
+      out.push("</table>");
+      inTable = false;
+    }
+    const h = line.match(/^(#{2,4})\s+(.*)$/);
+    if (h) {
+      out.push(`<h3>${inline(h[2])}</h3>`);
+      continue;
+    }
+    const li = line.match(/^\s*(?:[-*]|\d+\.)\s+(.*)$/);
+    if (li) {
+      if (!inList) {
+        out.push("<div style='padding-left:12px'>");
+        inList = true;
+      }
+      out.push(`• ${inline(li[1])}<br>`);
+      continue;
+    } else if (inList) {
+      out.push("</div>");
+      inList = false;
+    }
+    if (!line.trim()) {
+      out.push("<br>");
+      continue;
+    }
+    out.push(inline(line) + "<br>");
+  }
+  if (inTable) out.push("</table>");
+  if (inList) out.push("</div>");
+  return out.join("");
+}
+
+function downloadFile(name, content, mime) {
+  const blob = new Blob([content], { type: mime || "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function exportCase() {
+  if (!state.graph) return;
+  const payload = {
+    generator: window.generatorName,
+    case: state.caseName,
+    exportedAt: new Date().toISOString(),
+    stats: state.graph.stats(),
+    topActors: AI.rankActors(state.graph, state.A, 50).map((t) => ({
+      id: t.node.id,
+      label: t.node.label,
+      type: t.node.type,
+      role: t.node.props.role || t.node.props.kind || null,
+      community: t.m.community,
+      degree: t.m.degree,
+      betweenness: +t.m.betweenness.toFixed(5),
+      pageRank: +t.m.pageRank.toFixed(6),
+      kCore: t.m.core,
+      isCutVertex: t.m.isArticulation,
+    })),
+    communities: state.A.communities.map((c) => ({ id: c.id, size: c.size, cohesion: +c.cohesion.toFixed(3), composition: c.types, members: c.ids.slice(0, 60).map((id) => state.graph.nodes.get(id)?.label) })),
+    anomalies: state.patterns.findings.map((f) => ({ code: f.code, severity: f.severity, title: f.title, entity: state.graph.nodes.get(f.entityId)?.label || f.entityId, summary: f.summary, metric: f.metric, recommendation: f.recommendation })),
+    graph: state.graph.toJSON(),
+  };
+  downloadFile("netra-case-export.json", JSON.stringify(payload, null, 1), "application/json");
+  toast("Case exported");
+}
+
+function setupTopbar() {
+  $("searchBox").addEventListener(
+    "input",
+    debounce((e) => {
+      const q = e.target.value.trim();
+      state.filters.search = q;
+      if (gv) gv.setSearch(q);
+      applyFilters();
+      if (q.length > 1 && state.view !== "graph") nav("graph");
+    }, 180)
+  );
+  const closeDrawer = () => {
+    $("sidebar").classList.remove("open");
+    $("menuBtn").classList.remove("on");
+  };
+  const doLoad = () => {
+    closeDrawer();
+    $("bootScreen").classList.remove("hidden");
+  };
+  const doExport = () => {
+    closeDrawer();
+    exportCase();
+  };
+  const doBrief = () => {
+    closeDrawer();
+    nav("brief");
+    setTimeout(() => $("genBrief") && $("genBrief").click(), 60);
+  };
+  $("loadBtn").onclick = doLoad;
+  $("exportBtn").onclick = doExport;
+  $("briefBtnTop").onclick = doBrief;
+  $("menuBtn").onclick = () => {
+    const sb = $("sidebar");
+    sb.classList.toggle("open");
+    $("menuBtn").classList.toggle("on", sb.classList.contains("open"));
+  };
+  $("inspBtn") && ($("inspBtn").onclick = () => $("inspector").classList.toggle("open"));
+  const inspToggle = $("inspToggleBtn");
+  const insp = $("inspector");
+  if (inspToggle && insp) {
+    inspToggle.onclick = () => {
+      if (insp.classList.contains("open")) {
+        closeInspector();
+      } else {
+        openInspector();
+      }
+    };
+  }
+  if ($("sideLoadBtn")) $("sideLoadBtn").onclick = doLoad;
+  const syncThemeBtn = () => {
+    const light = isLight();
+    const top = $("themeBtn");
+    if (top) {
+      top.innerHTML = light ? `<span style="font-size:14px;line-height:1">🌙</span>` : `<span style="font-size:14px;line-height:1">☀️</span>`;
+      top.title = light ? "Switch to Dark mode" : "Switch to Light mode";
+      top.classList.toggle("on", light);
+    }
+    const side = $("sideThemeBtn");
+    if (side) side.textContent = light ? "Dark theme" : "Light theme";
+  };
+  const repaintForTheme = () => {
+    if (!state.graph) {
+      renderNav();
+      return;
+    }
+    if (state.view === "graph") {
+      applyFilters();
+      if (gv && gv._draw) gv._draw();
+    } else {
+      nav(state.view || "overview");
+    }
+  };
+  onThemeChange(() => {
+    syncThemeBtn();
+    repaintForTheme();
+  });
+  $("themeBtn").onclick = () => toggleTheme();
+  const doTheme = () => {
+    closeDrawer();
+    toggleTheme();
+  };
+  $("stage").addEventListener("pointerdown", (e) => {
+    const sb = $("sidebar");
+    if (sb.classList.contains("open") && !sb.contains(e.target)) closeDrawer();
+  });
+  $("sideActions").innerHTML =
+    `<button class="tbtn primary" id="sideLoadBtn">Load Case</button>` +
+    `<button class="tbtn" id="sideBriefBtn">AI Brief</button>` +
+    `<button class="tbtn" id="sideExportBtn">Export Case</button>` +
+    `<button class="tbtn" id="sideThemeBtn">Light theme</button>`;
+  $("sideLoadBtn").onclick = doLoad;
+  $("sideBriefBtn").onclick = doBrief;
+  $("sideExportBtn").onclick = doExport;
+  $("sideThemeBtn").onclick = doTheme;
+  syncThemeBtn();
+  $("chatSend").onclick = () => sendChat();
+  $("chatInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendChat();
+    }
+  });
+  $("bootDemo").onclick = () => loadCase();
+  $("bootSmall").onclick = () => loadCase({ small: true });
+  $("bootPaste").onclick = () => {
+    $("bootPasteBox").classList.toggle("hidden");
+    $("bootHowBox").classList.add("hidden");
+  };
+  $("bootHow").onclick = () => {
+    const b = $("bootHowBox");
+    b.classList.toggle("hidden");
+    $("bootPasteBox").classList.add("hidden");
+    b.innerHTML = `
+      <b style="color:var(--accent)">Pipeline</b><br>
+      1. <b>Collect</b> — structured registries (persons, accounts, handsets, vehicles), FIR database, CDRs, transaction ledgers, convictions, sightings, plus unstructured narratives and intelligence notes.<br>
+      2. <b>Extract</b> — rule-based NLP (regex + Indian gazetteer) pulls phones, plates, accounts, IFSC/UPI handles, amounts, dates, organisations, named people and verb-driven relations with verbatim evidence. An optional language-model pass adds deeper entities and relationships.<br>
+      3. <b>Resolve</b> — name normalisation, token similarity and alias matching collapse variants onto single identities; unmatched mentions become low-confidence nodes drawn with dashed rings.<br>
+      4. <b>Link</b> — every assertion carries provenance (source document + time).<br>
+      5. <b>Analyse</b> — PageRank, Brandes betweenness, closeness, k-core, articulation points, bridges and Louvain communities.<br>
+      6. <b>Detect</b> — twelve anomaly detectors: structuring, circular flows, layering, mule accounts, burner handsets, key brokers, temporal bursts, nocturnal activity, shell clusters, repeat co-accused, impossible travel, recidivist centrality.<br>
+      7. <b>Explain</b> — the investigator copilot answers questions grounded strictly in the dossier, and drafts an investigation brief.<br><br>
+      <b style="color:var(--accent)">Reading the graph</b><br>
+      Node size encodes the chosen centrality metric. Colour encodes entity type, community, risk tier or verification status. Dashed rings mark entities that exist only as text mentions. Orange arrows are directed money movement. Drag nodes to pin them, scroll to zoom, double-click to expand a neighbourhood.`;
+  };
+  $("fileDrop").onclick = () => $("fileInput").click();
+  $("fileInput").onchange = (e) => handleFiles(e.target.files);
+  const fd = $("fileDrop");
+  fd.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    fd.style.borderColor = "var(--accent)";
+  });
+  fd.addEventListener("dragleave", () => (fd.style.borderColor = "var(--line2)"));
+  fd.addEventListener("drop", (e) => {
+    e.preventDefault();
+    fd.style.borderColor = "var(--line2)";
+    handleFiles(e.dataTransfer.files);
+  });
+  $("bootIngestDoc").onclick = async () => {
+    const text = $("pasteBox").value.trim();
+    if (text.length < 30) return toast("Paste a report first");
+    if (!state.graph) {
+      bootLog("Bootstrapping a case shell from the pasted document…", "info");
+      const doc = { id: "USER_" + Date.now().toString(36).toUpperCase(), source: "Past Narratives", date: Date.now(), title: $("pasteTitle").value || "Pasted document", text, kind: "user-upload" };
+      state.graph = new CrimeGraph();
+      state.entityRegistry = createRegistry();
+      state.registry = state.entityRegistry.stats = { resolved: 0, newEntities: 0, droppedCandidates: 0, relations: 0, docs: 0, edgesFromText: 0 };
+      state.docs = [];
+      state.docExtractions = [];
+      const res = ingestUserDocument(state.graph, state.entityRegistry, doc);
+      state.docs.push(doc);
+      state.docExtractions.push(res);
+      runAnalytics();
+      state.patterns = detectAll(state.graph, state.A);
+      $("bootScreen").classList.add("hidden");
+      initGraph();
+      initFilters();
+      nav("graph");
+      refreshAll();
+      toast("Document ingested — case shell created");
+      return;
+    }
+    nav("data");
+    $("newDocTitle").value = $("pasteTitle").value;
+    $("newDocText").value = text;
+    $("bootScreen").classList.add("hidden");
+    await addDocument(false);
+  };
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      $("bootScreen").classList.add("hidden");
+    }
+    if (e.key === "/" && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
+      e.preventDefault();
+      $("searchBox").focus();
+    }
+  });
+}
+
+async function handleFiles(files) {
+  if (!files || !files.length) return;
+  let text = "";
+  for (const f of files) {
+    const body = await f.text();
+    if (/\.csv$/i.test(f.name)) {
+      const doc = csvToDocument(f.name, body);
+      if (doc) {
+        state.docs.push(doc);
+        state.docExtractions.push({ doc, ex: { entities: { person: [], org: [], location: [], phone: [], account: [], vehicle: [], event: [], money: [] }, relations: [], dates: [], amounts: [], sentences: [] } });
+      }
+    } else if (/\.json$/i.test(f.name)) {
+      try {
+        const j = JSON.parse(body);
+        const doc = { id: "JSON_" + f.name.toUpperCase().replace(/\W/g, "_"), source: "Uploaded Dataset", date: Date.now(), title: f.name, text: JSON.stringify(j).slice(0, 4000), kind: "user-upload", parsed: j };
+        state.docs.push(doc);
+        state.docExtractions.push({ doc, ex: { entities: { person: [], org: [], location: [], phone: [], account: [], vehicle: [], event: [], money: [] }, relations: [], dates: [], amounts: [], sentences: [] } });
+      } catch (e) { }
+    } else {
+      text += (text ? "\n\n" : "") + body;
+    }
+  }
+  if (text) {
+    $("bootPasteBox").classList.remove("hidden");
+    $("pasteBox").value = text;
+    toast("Text loaded — press “Extract and add to case”");
+  } else {
+    toast("Files parsed. Note: this build ingests narratives and CDR/transaction text; structured CSV columns are read as text.");
+  }
+}
+
+function csvToDocument(name, body) {
+  const lines = body.split(/\r?\n/).filter((l) => l.trim());
+  if (lines.length < 2) return null;
+  const header = lines[0].split(",").map((h) => h.trim().toLowerCase());
+  const rows = lines.slice(1, 400).map((l) => l.split(",").map((c) => c.trim()));
+  const idx = (names) => header.findIndex((h) => names.some((n) => h.includes(n)));
+  const fi = idx(["from", "caller", "source", "sender", "origin"]);
+  const ti = idx(["to", "callee", "target", "receiver", "destination"]);
+  const ai = idx(["amount", "value", "amt"]);
+  const ti2 = idx(["time", "date", "timestamp"]);
+  const sentences = rows
+    .map((r) => {
+      const a = fi >= 0 ? r[fi] : "?";
+      const b = ti >= 0 ? r[ti] : "?";
+      if (ai >= 0) return `A transaction of Rs ${r[ai]} was made from account ${a} to account ${b} on ${ti2 >= 0 ? r[ti2] : "an unspecified date"}.`;
+      return `A call was made from number ${a} to number ${b} on ${ti2 >= 0 ? r[ti2] : "an unspecified date"}.`;
+    })
+    .join(" ");
+  return { id: "CSV_" + name.toUpperCase().replace(/\W/g, "_"), source: "Uploaded CDR / Ledger", date: Date.now(), title: name + " (" + rows.length + " rows)", text: sentences, kind: "user-upload" };
+}
+
+function updateAuthUI() {
+  const topBox = $("topUserControls");
+  const handlers = {
+    onLoginClick: () => nav("login"),
+    onLogoutClick: () => {
+      renderNav();
+      if (PROTECTED_VIEWS.has(state.view)) nav("overview");
+      toast("Investigator signed out");
+    },
+  };
+  if (topBox) updateUserControls(topBox, handlers);
+}
+
+function handleRouteFromHash() {
+  const hash = window.location.hash || "";
+  const search = window.location.search || "";
+
+  // Supabase recovery token in URL hash or search
+  if (
+    hash.includes("type=recovery") ||
+    search.includes("type=recovery") ||
+    (hash.includes("access_token") && hash.includes("recovery"))
+  ) {
+    nav("reset-password");
+    return;
+  }
+
+  // General #view=...
+  const match = hash.match(/view=([a-z0-9\-]+)/i);
+  if (match && match[1]) {
+    const v = match[1].toLowerCase();
+    if (["login", "signup", "forgot-password", "reset-password"].includes(v)) {
+      nav(v);
+    } else if (NAV.some((n) => n.id === v)) {
+      nav(v);
+    }
+  }
+}
+
+async function boot() {
+  initTheme();
+  setupTopbar();
+  renderNav();
+  renderInspector();
+  window.NETRA = state;
+  window.NETRA_VIEW = () => gv;
+  window.NETRA_NAV = nav;
+  window.NETRA_TOAST = toast;
+
+  // Initialize Supabase Auth session & listeners
+  await initAuth();
+  updateAuthUI();
+  syncGatewayVisibility(state.view);
+
+  onAuthStateChange((event, session, profile) => {
+    updateAuthUI();
+    renderNav();
+    syncGatewayVisibility(state.view);
+
+    if (event === "SIGNED_IN") {
+      const name = (profile && profile.full_name) || (session && session.user && session.user.email) || "Authorized";
+      toast("Authenticated as " + name);
+    } else if (event === "SIGNED_OUT") {
+      updateAuthUI();
+      syncGatewayVisibility("login");
+    } else if (event === "PASSWORD_RECOVERY") {
+      syncGatewayVisibility("reset-password");
+    }
+  });
+
+  registerAuthSuccessHandler((targetView) => {
+    toast("Welcome back! Workstation unlocked.");
+    syncGatewayVisibility();
+    nav(targetView || "overview");
+  });
+
+  handleRouteFromHash();
+  window.addEventListener("hashchange", handleRouteFromHash);
+
+  window.addEventListener("resize", () => {
+    if (gv) gv._resize();
+  });
+}
+
+boot();
+

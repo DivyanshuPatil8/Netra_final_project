@@ -1,0 +1,38 @@
+project_id = "sih26189"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public"]
+extra_search_path = ["public", "extensions"]
+
+[db]
+major_version = 15
+
+[auth]
+enabled = true
+site_url = "http://localhost:3000"
+additional_redirect_urls = ["http://localhost:3000"]
+
+[functions.global-search]
+verify_jwt = true
+[functions.entity-network]
+verify_jwt = true
+[functions.entity-profile]
+verify_jwt = true
+[functions.case-search]
+verify_jwt = true
+[functions.import-dataset]
+verify_jwt = true
+[functions.entity-resolution]
+verify_jwt = true
+[functions.analyze-network]
+verify_jwt = true
+[functions.detect-patterns]
+verify_jwt = true
+[functions.ai-analysis]
+verify_jwt = true
+[functions.dashboard]
+verify_jwt = true
+[functions.generate-report]
+verify_jwt = true

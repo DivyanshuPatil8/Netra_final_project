@@ -1,0 +1,11 @@
+import { authenticatedClient, error, handleOptions, json } from "../shared/http.ts";
+
+type Edge = { source_entity_id: string; target_entity_id: string; strength: number | null; confidence_score: number | null };
+function communities(graph: Map<string, Set<string>>) { const visited = new Set<string>(); const result: string[][] = []; for (const node of graph.keys()) { if (visited.has(node)) continue; const group: string[] = []; const queue = [node]; visited.add(node); while (queue.length) { const current = queue.pop()!; group.push(current); for (const neighbor of graph.get(current) || []) if (!visited.has(neighbor)) { visited.add(neighbor); queue.push(neighbor); } } result.push(group); } return result; }
+serve(async (req) => { const preflight = handleOptions(req); if (preflight) return preflight;
+  try { const { client } = await authenticatedClient(req); const { data, error: databaseError } = await client.from("entity_relationships").select("source_entity_id,target_entity_id,strength,confidence_score").limit(5000); if (databaseError) throw databaseError;
+    const graph = new Map<string, Set<string>>(); for (const edge of (data || []) as Edge[]) { for (const [left, right] of [[edge.source_entity_id, edge.target_entity_id], [edge.target_entity_id, edge.source_entity_id]]) { const links = graph.get(left) || new Set<string>(); links.add(right); graph.set(left, links); } }
+    const degree = Object.fromEntries([...graph].map(([node, links]) => [node, links.size])); const clusters = communities(graph); const ranked = Object.entries(degree).sort(([, a], [, b]) => b - a).slice(0, 100).map(([entity_id, score]) => ({ entity_id, degree: score, interpretation: "Connection count only; it is not evidence of wrongdoing." }));
+    return json({ success: true, data: { degree_centrality: ranked, communities: clusters.map((members, index) => ({ community_id: index + 1, members })) }, metadata: { relationship_count: data?.length || 0, analysis_limit: 5000, evidence_status: "FACT" } });
+  } catch (caught) { const unauthenticated = caught instanceof Error && caught.message === "UNAUTHENTICATED"; return error(unauthenticated ? "UNAUTHENTICATED" : "ANALYSIS_FAILED", unauthenticated ? "Authentication required" : "Network analysis could not be completed", unauthenticated ? 401 : 500); }
+});
